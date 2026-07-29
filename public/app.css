@@ -25,6 +25,18 @@ body {
   --shadow: 0 2px 10px rgba(0,0,0,.45);
   --tb-h: 34px;
 
+  /* frosted glass. Panels float over content, so a real backdrop blur reads as depth
+     rather than as a flat grey box. */
+  --glass: rgba(30, 30, 35, .72);
+  --glass-hi: rgba(255, 255, 255, .07);
+  --glass-line: rgba(255, 255, 255, .12);
+  --glass-blur: blur(30px) saturate(170%);
+  --glass-shadow: 0 16px 48px rgba(0, 0, 0, .55), 0 1px 0 var(--glass-hi) inset;
+
+  /* page theme — the reading surface, independent of the app chrome theme */
+  --page-fg: #1a1a1a;
+  --page-filter: none;
+
   background: var(--bg);
   color: var(--fg);
   font: 13px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -38,12 +50,22 @@ body[data-theme="light"] {
   --fg: #1c1c1e; --fg-dim: #5f5f68; --fg-faint: #96969e;
   --line: #dcdad4; --accent: #3f4a8c; --page-bg: #e6e4df;
   --shadow: 0 2px 10px rgba(0,0,0,.12);
+  --glass: rgba(255, 255, 255, .74);
+  --glass-hi: rgba(255, 255, 255, .8);
+  --glass-line: rgba(0, 0, 0, .10);
+  --glass-shadow: 0 16px 48px rgba(60, 55, 45, .20), 0 1px 0 var(--glass-hi) inset;
 }
+/* Warmer and lighter than the old sepia — pulled off the Quran.com palette the user
+   pointed at: ivory paper, soft tan chrome, dark umber text. */
 body[data-theme="sepia"] {
-  --bg: #efe6d4; --bg-2: #f7f0e2; --bg-3: #e4d8c2;
-  --fg: #3a2f22; --fg-dim: #6d5c46; --fg-faint: #97866e;
-  --line: #d6c7ac; --accent: #8a6a3a; --page-bg: #ddcfb5;
-  --shadow: 0 2px 10px rgba(80,60,30,.18);
+  --bg: #f3ece0; --bg-2: #fbf6ec; --bg-3: #e6dbc7;
+  --fg: #33291c; --fg-dim: #6a5b44; --fg-faint: #9a8a6f;
+  --line: #ddd0b8; --accent: #7d6a3f; --page-bg: #e8dfcc;
+  --shadow: 0 2px 10px rgba(90,70,35,.16);
+  --glass: rgba(251, 246, 236, .78);
+  --glass-hi: rgba(255, 255, 255, .75);
+  --glass-line: rgba(120, 100, 60, .18);
+  --glass-shadow: 0 16px 48px rgba(90, 70, 35, .22), 0 1px 0 var(--glass-hi) inset;
 }
 body[data-theme="dim"] {
   --bg: #232326; --bg-2: #2a2a2e; --bg-3: #33333a;
@@ -55,6 +77,25 @@ body[data-theme="black"] {
   --fg: #e4e1da; --fg-dim: #8d8d95; --fg-faint: #5c5c64;
   --line: #232328; --accent: #7c86d8; --page-bg: #000000;
 }
+
+/* ---------------- page themes ----------------
+   The reading surface, set separately from the app chrome. A PDF or comic page is a bitmap,
+   so a theme cannot just recolour it — Night and Sepia carry a CSS filter that retints the
+   pixels, which is how a scanned page can actually be read at 2am. EPUB is real text, so it
+   takes --page-fg directly. */
+body[data-page="white"]     { --page-bg: #ffffff; --page-fg: #1a1a1a; --page-filter: none; }
+/* Aquile's own Silver, from its settings store: BackColor #CECECE / ForeColor #000000 */
+body[data-page="silver"]    { --page-bg: #cecece; --page-fg: #000000; --page-filter: none; }
+body[data-page="sepia"]     { --page-bg: #faf4e6; --page-fg: #3b3122;
+                              --page-filter: sepia(.32) saturate(.88) brightness(.99) contrast(1.02); }
+body[data-page="night"]     { --page-bg: #0b0b0d; --page-fg: #c9c6c0;
+                              --page-filter: invert(.92) hue-rotate(180deg) contrast(.92) brightness(1.06); }
+body[data-page="solarized"] { --page-bg: #002b36; --page-fg: #93a1a1;
+                              --page-filter: invert(.90) hue-rotate(175deg) sepia(.28) saturate(1.35) brightness(1.02); }
+body[data-page="custom"]    { --page-filter: none; }
+
+/* the filter rides on the bitmap only, never on the text layer or page furniture */
+.pg > canvas, .pg > img { filter: var(--page-filter, none); }
 
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
 input, select { font: inherit; color: inherit; }
@@ -79,7 +120,10 @@ body.maximized .rz { display: none; }
 /* ---------------- titlebar ---------------- */
 #titlebar {
   height: var(--tb-h); display: flex; align-items: stretch;
-  background: var(--bg); border-bottom: 1px solid var(--line);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-bottom: 1px solid var(--glass-line);
   position: relative; z-index: 60;
 }
 #tb-drag { flex: 1; display: flex; align-items: center; gap: 8px; padding-left: 10px; min-width: 0; -webkit-app-region: drag; }
@@ -195,13 +239,15 @@ body.pane-open #stage { right: 288px; }
 #surface { position: absolute; inset: 0; overflow: auto; }
 /* continuous vertical: a single scrolling column */
 #surface[data-mode="cont-v"] { display: flex; flex-direction: column; align-items: center; gap: var(--gap, 12px); padding: var(--gap, 12px); overflow-x: hidden; }
-/* continuous horizontal: the Comics++ feel — one scrolling row, momentum left/right */
+/* continuous horizontal: the Comics++ feel — one scrolling row, momentum left/right.
+   overflow is auto on BOTH axes: once you zoom past fit, a page is taller than the
+   viewport and the vertical axis has to be reachable too. */
 #surface[data-mode="cont-h"] {
   display: flex; flex-direction: row; align-items: center; gap: var(--gap, 12px);
-  padding: var(--gap, 12px); overflow-y: hidden;
-  overscroll-behavior-x: contain; scrollbar-width: none;
+  padding: var(--gap, 12px); overflow: auto;
+  overscroll-behavior: contain; scrollbar-width: none;
 }
-#surface[data-mode="cont-h"]::-webkit-scrollbar { height: 0; }
+#surface[data-mode="cont-h"]::-webkit-scrollbar { width: 0; height: 0; }
 #surface[data-rtl="1"][data-mode="cont-h"] { flex-direction: row-reverse; }
 /* paged: one spread at a time. It still has to scroll — at fit-width a portrait page is
    taller than the viewport, and `overflow: hidden` made the top and bottom of every page
@@ -238,8 +284,9 @@ body.pane-open #stage { right: 288px; }
 }
 
 /* epub chapters render as flowed text, not bitmaps */
+/* EPUB is real text, so the page theme applies directly rather than through a filter */
 .epub-doc {
-  background: var(--bg-2); color: var(--fg); max-width: var(--epub-width, 44em);
+  background: var(--page-bg); color: var(--page-fg); max-width: var(--epub-width, 44em);
   padding: var(--epub-pad, 2.6em) var(--epub-pad, 2.6em) 4em;
   font-size: var(--epub-fs, 17px); line-height: var(--epub-lh, 1.65);
   border-radius: 8px; user-select: text; cursor: auto;
@@ -267,7 +314,14 @@ body.pane-open #stage { right: 288px; }
 #reader-error { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 40px; text-align: center; color: var(--fg-dim); }
 
 /* ---------------- history-marker scrollbar ---------------- */
-#scrollbar { position: absolute; left: 0; right: 0; bottom: 0; height: 22px; display: flex; align-items: center; gap: 10px; padding: 0 10px; background: var(--bg); border-top: 1px solid var(--line); z-index: 20; }
+#scrollbar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 22px;
+  display: flex; align-items: center; gap: 10px; padding: 0 10px;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-top: 1px solid var(--glass-line); z-index: 20;
+}
 body.pane-open #scrollbar { right: 288px; }
 #sb-track { position: relative; flex: 1; height: 6px; background: var(--bg-3); border-radius: 3px; cursor: pointer; }
 #sb-progress { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); border-radius: 3px; opacity: .55; }
@@ -280,9 +334,16 @@ body.pane-open #scrollbar { right: 288px; }
 #sb-readout { font-size: 11px; color: var(--fg-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* ---------------- side pane (toc / bookmarks / thumbs) ---------------- */
-#tocpane { position: absolute; top: 0; right: 0; bottom: 0; width: 288px; background: var(--bg-2); border-left: 1px solid var(--line); display: flex; flex-direction: column; z-index: 30; }
-#tocpane[hidden] { display: none; }
-.pane-head { display: flex; align-items: center; padding: 6px 6px 6px 8px; border-bottom: 1px solid var(--line); }
+#tocpane {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 288px;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-left: 1px solid var(--glass-line);
+  box-shadow: -12px 0 36px rgba(0,0,0,.35);
+  display: flex; flex-direction: column; z-index: 30;
+}
+.pane-head { display: flex; align-items: center; padding: 6px 6px 6px 8px; border-bottom: 1px solid var(--glass-line); }
 .pane-tabs { display: flex; gap: 2px; flex: 1; }
 .ptab { height: 24px; padding: 0 9px; border-radius: 5px; font-size: 11.5px; color: var(--fg-dim); }
 .ptab:hover { background: var(--bg-3); color: var(--fg); }
@@ -304,13 +365,64 @@ body.pane-open #scrollbar { right: 288px; }
 .thumb span { position: absolute; bottom: 0; right: 0; background: rgba(0,0,0,.6); color: #fff; font-size: 9px; padding: 0 3px; }
 .pane-empty { padding: 18px 10px; color: var(--fg-faint); font-size: 12px; text-align: center; line-height: 1.5; }
 
-/* ---------------- modal ---------------- */
-#modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; z-index: 8000; }
-#modal[hidden] { display: none; }
-#modal-card { width: min(560px, 92vw); max-height: 84vh; background: var(--bg-2); border: 1px solid var(--line); border-radius: 11px; box-shadow: 0 18px 50px rgba(0,0,0,.5); display: flex; flex-direction: column; }
-.modal-head { display: flex; align-items: center; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--line); }
-.modal-head h2 { margin: 0; font-size: 14px; flex: 1; }
-.modal-body { padding: 14px 16px 18px; overflow: auto; }
+/* ---------------- settings popover (frosted, anchored under the gear) ----------------
+   Aquile floats this panel off the toolbar button rather than dimming the whole window, and
+   that reads as much lighter-weight. The scrim stays for click-away but is nearly invisible. */
+#modal { position: fixed; inset: 0; background: rgba(0,0,0,.18); z-index: 8000; }
+#modal.centred { display: grid; place-items: center; background: rgba(0,0,0,.45); }
+#modal-card {
+  position: absolute; top: calc(var(--tb-h) + 6px); right: 10px;
+  width: min(390px, calc(100vw - 20px)); max-height: calc(100vh - var(--tb-h) - 22px);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-line);
+  border-radius: 14px;
+  box-shadow: var(--glass-shadow);
+  display: flex; flex-direction: column; overflow: hidden;
+  animation: pop .16s cubic-bezier(.2,.7,.3,1);
+}
+#modal.centred #modal-card {
+  position: relative; top: auto; right: auto;
+  width: min(560px, 92vw); max-height: 84vh;
+}
+@keyframes pop { from { opacity: 0; transform: translateY(-6px) scale(.985); } to { opacity: 1; transform: none; } }
+.modal-head { display: flex; align-items: center; padding: 11px 10px 11px 15px; border-bottom: 1px solid var(--glass-line); }
+.modal-head h2 { margin: 0; font-size: 13px; flex: 1; font-weight: 600; }
+.modal-body { padding: 12px 15px 16px; overflow: auto; }
+
+/* Aquile's page-theme grid: 3 across, 2 down, each swatch previewing its own colours */
+.pt-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+.pt {
+  height: 42px; border-radius: 8px; border: 2px solid transparent;
+  font-size: 12px; font-weight: 500; display: grid; place-items: center;
+  box-shadow: 0 1px 3px rgba(0,0,0,.25);
+}
+.pt.on { border-color: var(--accent); }
+.pt-custom { position: relative; overflow: hidden; }
+.pt-custom i {
+  position: absolute; width: 50%; height: 50%; display: block;
+}
+.pt-custom i:nth-child(1) { top: 0; left: 0; background: #e5423b; }
+.pt-custom i:nth-child(2) { top: 0; left: 50%; background: #2ea043; }
+.pt-custom i:nth-child(3) { top: 50%; left: 0; background: #2f6fd0; }
+.pt-custom i:nth-child(4) { top: 50%; left: 50%; background: #e8d117; }
+.pt-custom span { position: relative; z-index: 1; }
+
+/* page-layout picker. Each button draws its own column arrangement and captions it —
+   Aquile uses bare icons, but "scroll" and "single page" are indistinguishable that way. */
+.pl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.pl {
+  padding: 7px 4px 6px; border-radius: 8px; border: 2px solid var(--glass-line);
+  background: var(--bg-2); display: grid; justify-items: center; gap: 6px;
+}
+.pl.on { border-color: var(--accent); }
+.pl .art { display: flex; gap: 4px; align-items: flex-start; height: 22px; }
+.pl .art div { display: grid; gap: 2px; align-content: start; }
+.pl u { display: block; width: 22px; height: 2px; background: var(--fg-dim); border-radius: 2px; }
+.pl.narrow u { width: 9px; }
+.pl b { font-size: 10.5px; font-weight: 500; color: var(--fg-dim); }
+.pl.on b { color: var(--fg); }
 .row { display: flex; align-items: center; gap: 10px; padding: 7px 0; }
 .row label { flex: 1; font-size: 12.5px; }
 .row .hint { display: block; color: var(--fg-faint); font-size: 11px; margin-top: 1px; line-height: 1.4; }
@@ -325,5 +437,13 @@ body.pane-open #scrollbar { right: 288px; }
 .keymap { display: grid; grid-template-columns: 1fr auto; gap: 3px 10px; font-size: 12px; }
 .keymap kbd { background: var(--bg-3); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; font: inherit; font-size: 11px; color: var(--fg-dim); }
 
-#toast { position: fixed; left: 50%; bottom: 42px; transform: translateX(-50%); background: var(--bg-3); border: 1px solid var(--line); color: var(--fg); padding: 8px 15px; border-radius: 8px; font-size: 12.5px; box-shadow: var(--shadow); z-index: 9500; }
+#toast {
+  position: fixed; left: 50%; bottom: 42px; transform: translateX(-50%);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-line); color: var(--fg);
+  padding: 8px 16px; border-radius: 999px; font-size: 12.5px;
+  box-shadow: var(--glass-shadow); z-index: 9500;
+}
 #toast[hidden] { display: none; }

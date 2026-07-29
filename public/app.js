@@ -81,11 +81,24 @@ const api = {
 
 /* ============================ settings ============================ */
 
+// Six reading surfaces, matching Aquile's set. Silver uses Aquile's own stored values
+// (#CECECE on #000000). Sepia is warmer and lighter than Aquile's — taken off the
+// Quran.com palette: ivory paper, umber ink.
+const PAGE_THEMES = [
+  { id: 'white', name: 'White', bg: '#ffffff', fg: '#1a1a1a' },
+  { id: 'silver', name: 'Silver', bg: '#cecece', fg: '#000000' },
+  { id: 'sepia', name: 'Sepia', bg: '#faf4e6', fg: '#3b3122' },
+  { id: 'night', name: 'Night', bg: '#0b0b0d', fg: '#c9c6c0' },
+  { id: 'solarized', name: 'Solarized', bg: '#002b36', fg: '#93a1a1' },
+  { id: 'custom', name: 'Custom', bg: '#1b1b1f', fg: '#e8e5de' },
+];
+
 const DEFAULTS = {
   theme: 'dark',
-  pageMode: 'one',            // one | two | twoCover | cont
-  contAxis: 'v',              // v | h   (horizontal continuous is the Comics++ feel)
-  fitMode: 'width',           // width | height | page | actual
+  // Opens every book in the sideways scroll view — the layout the user settled on.
+  pageMode: 'cont',           // one | two | twoCover | cont
+  contAxis: 'h',              // v | h   (horizontal continuous is the Comics++ feel)
+  fitMode: 'height',          // width | height | page | actual
   zoom: 1,
   gap: 12,
   mangaDefault: false,
@@ -93,8 +106,11 @@ const DEFAULTS = {
   preloadAfter: 4,
   quality: 'balanced',        // crisp | balanced | light  (Cover's three-way trade)
   brightness: 0,              // 0..0.75 virtual dim
-  pageBg: '',                 // '' = follow theme
+  pageTheme: 'sepia',         // one of PAGE_THEMES
+  customPageBg: '#1b1b1f',
+  customPageFg: '#e8e5de',
   showPageNumber: 'on',       // on | fade | off
+  footer: 'pages-title-progress',
   historyMarkers: 12,
   keepAwake: true,
   animations: true,
@@ -135,11 +151,23 @@ function setOpt(key, val, perBook) {
 function applyTheme() {
   document.body.dataset.theme = S.theme;
   document.body.style.setProperty('--gap', opt('gap') + 'px');
-  const bg = opt('pageBg');
-  if (bg) document.body.style.setProperty('--page-bg', bg);
-  else document.body.style.removeProperty('--page-bg');
+  applyPageTheme();
   document.getElementById('dim').style.opacity = String(opt('brightness') || 0);
   syncNativeTheme();
+}
+
+// The page theme is a body data attribute so the CSS can carry per-theme bitmap filters;
+// Custom is the one case that needs inline values.
+function applyPageTheme() {
+  const id = opt('pageTheme') || 'sepia';
+  document.body.dataset.page = id;
+  if (id === 'custom') {
+    document.body.style.setProperty('--page-bg', opt('customPageBg'));
+    document.body.style.setProperty('--page-fg', opt('customPageFg'));
+  } else {
+    document.body.style.removeProperty('--page-bg');
+    document.body.style.removeProperty('--page-fg');
+  }
 }
 
 /* ============================ state ============================ */
@@ -196,6 +224,7 @@ function toast(msg, ms) {
   $('sort-by').value = S.sortBy;
   $('tile-size').value = S.tileSize;
   $('sort-dir').textContent = S.sortDesc ? '↓' : '↑';
+  applyFooter();
   try {
     await reloadLibrary();
     host.log('info', 'library ready: ' + lib.books.length + ' books, ' + lib.roots.length + ' roots');
@@ -518,7 +547,7 @@ function dominantColor(canvas) {
 }
 
 function bookMenu(b) {
-  openModal(b.title, (body) => {
+  openModalCentred(b.title, (body) => {
     const rows = [
       ['Favourite', 'checkbox', b.favorite, (v) => { b.favorite = v; patchBook(b.id, { favorite: v }); renderCounts(); renderGrid(); }],
       ['Manga / right-to-left', 'checkbox', b.isManga, (v) => { b.isManga = v; b.isMangaSet = true; patchBook(b.id, { isManga: v }); }],
@@ -812,14 +841,57 @@ function wireReader() {
   });
 
   surface.addEventListener('scroll', onScroll, { passive: true });
-  // In horizontal continuous mode a vertical wheel should scroll the row — that is the
-  // gesture that makes Comics++ feel right on a laptop trackpad.
+
+  // Full touchpad control, in one handler:
+  //   pinch  -> Chromium reports a trackpad pinch as wheel + ctrlKey, so that IS the zoom
+  //   shift  -> horizontal pan on any layout
+  //   plain  -> normal pan; in cont-h a vertical two-finger scroll drives the row sideways,
+  //             which is the gesture that makes horizontal reading feel right on a laptop
   surface.addEventListener('wheel', (e) => {
+    if (e.ctrlKey || e.metaKey) {
+      if (cur.epub) {
+        // text reflows rather than scaling: step the font instead
+        const dir = e.deltaY < 0 ? 1 : -1;
+        setOpt('epubFontSize', Math.min(40, Math.max(11, (+opt('epubFontSize') || 17) + dir)), false);
+        applyEpubVars();
+        toast(opt('epubFontSize') + 'px', 900);
+      } else {
+        // deltaY is small and continuous during a pinch; exponentiate for even feel
+        setZoom((opt('zoom') || 1) * Math.exp(-e.deltaY * 0.0022), e.clientX, e.clientY);
+      }
+      e.preventDefault();
+      return;
+    }
+    if (e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      surface.scrollLeft += e.deltaY;
+      e.preventDefault();
+      return;
+    }
     if (cur.mode !== 'cont-h') return;
-    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;   // genuine horizontal gesture: let it through
+    // if zoom made the page taller than the viewport, vertical scroll belongs to the page
+    if (surface.scrollHeight - surface.clientHeight > 2) return;
     surface.scrollLeft += (cur.rtl ? -1 : 1) * e.deltaY;
     e.preventDefault();
   }, { passive: false });
+
+  // Middle-drag / space-drag panning, for when a page is zoomed well past the viewport.
+  let pan = null;
+  surface.addEventListener('pointerdown', (e) => {
+    if (e.button !== 1) return;                  // middle button only
+    pan = { x: e.clientX, y: e.clientY, l: surface.scrollLeft, t: surface.scrollTop };
+    surface.setPointerCapture(e.pointerId);
+    surface.style.cursor = 'grabbing';
+    e.preventDefault();
+  });
+  surface.addEventListener('pointermove', (e) => {
+    if (!pan) return;
+    surface.scrollLeft = pan.l - (e.clientX - pan.x);
+    surface.scrollTop = pan.t - (e.clientY - pan.y);
+  });
+  const endPan = () => { pan = null; surface.style.cursor = ''; };
+  surface.addEventListener('pointerup', endPan);
+  surface.addEventListener('pointercancel', endPan);
 
   const track = $('sb-track');
   const seekAt = (clientX) => {
@@ -950,6 +1022,7 @@ async function buildPages() {
   cur.pages = [];
 
   const first = await cur.source.natural(0);
+  cur.lastNatural = first;      // fallback size for pages whose real dimensions aren't known yet
   const box = fitBox(first);
 
   for (let i = 0; i < cur.count; i++) {
@@ -995,6 +1068,77 @@ let measureTimer = null;
 function scheduleMeasure() {
   clearTimeout(measureTimer);
   measureTimer = setTimeout(() => { if (cur.book) sweep(); }, 80);
+}
+
+/* ---- zoom ----
+ * A full rebuild per zoom step would recreate hundreds of page elements and drop every
+ * bitmap, which pinch-zoom makes obvious. Instead: resize the boxes (pure style writes, and
+ * the canvas/img inside is width:100% so it stretches instantly), keep the point under the
+ * cursor fixed, then re-render only the visible pages once the gesture settles.
+ */
+const ZOOM_MIN = 0.15, ZOOM_MAX = 8;
+let zoomSettle = null;
+
+function resizeBoxes() {
+  const n = liveCount();
+  for (let i = 0; i < n; i++) {
+    const slot = cur.pages[i];
+    if (!slot) continue;
+    const nat = (cur.source && cur.source.sizes && cur.source.sizes.get(i)) || cur.lastNatural;
+    if (!nat) continue;
+    const box = fitBox(nat);
+    slot.el.style.width = box.w + 'px';
+    slot.el.style.height = box.h + 'px';
+  }
+}
+
+// Drop the rasterised copies so sweep() redraws them at the new scale; placeholders keep
+// their (already correct) boxes so nothing jumps.
+function invalidateRasters() {
+  const n = liveCount();
+  for (let i = 0; i < n; i++) {
+    const slot = cur.pages[i];
+    if (!slot || slot.state === 'idle') continue;
+    slot.liveGen++;
+    try { cur.source.unload(i, slot.el, slot); } catch (_) {}
+    slot.el.classList.add('pending');
+    slot.state = 'idle';
+  }
+  sweep();
+}
+
+function setZoom(z, anchorX, anchorY) {
+  if (!cur.book || cur.epub) return;
+  z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+  const prev = opt('zoom') || 1;
+  if (Math.abs(z - prev) < 0.0005) return;
+
+  // anchorX/Y are viewport-relative; convert to content space so the pixel under the
+  // pointer stays under the pointer.
+  const r = surface.getBoundingClientRect();
+  const ax = (anchorX == null ? r.width / 2 : anchorX - r.left);
+  const ay = (anchorY == null ? r.height / 2 : anchorY - r.top);
+  const cx = surface.scrollLeft + ax;
+  const cy = surface.scrollTop + ay;
+  const k = z / prev;
+
+  setOpt('zoom', z, true);
+  resizeBoxes();
+  surface.scrollLeft = cx * k - ax;
+  surface.scrollTop = cy * k - ay;
+
+  clearTimeout(zoomSettle);
+  zoomSettle = setTimeout(invalidateRasters, 170);
+  showZoomBadge(z);
+}
+
+function nudgeZoom(factor) { setZoom((opt('zoom') || 1) * factor, null, null); }
+function resetZoom() { setZoom(1, null, null); }
+
+let badgeTimer = null;
+function showZoomBadge(z) {
+  toast(Math.round(z * 100) + '%', 900);
+  clearTimeout(badgeTimer);
 }
 
 async function relayout(keepPage) {
@@ -1263,13 +1407,23 @@ function renderMarkers() {
   }
 }
 
+// Aquile lets you choose what the footer shows; same set here.
+function applyFooter() {
+  const mode = opt('footer') || 'pages-title-progress';
+  $('scrollbar').hidden = mode === 'none';
+  $('sb-readout').hidden = mode === 'none';
+  $('sb-track').style.display = (mode === 'pages') ? 'none' : '';
+  if (cur.book) updateReadout();
+}
+
 function updateReadout() {
+  const mode = opt('footer') || 'pages-title-progress';
   $('sb-page').textContent = String(cur.page + 1);
   $('sb-total').textContent = String(cur.count);
   let f = cur.count > 1 ? cur.page / (cur.count - 1) : 0;
   $('sb-progress').style.width = (f * 100) + '%';
   $('sb-thumb').style.left = (f * 100) + '%';
-  $('tb-sub').textContent = cur.book ? (cur.page + 1) + ' / ' + cur.count : '';
+  $('tb-sub').textContent = (cur.book && mode.indexOf('title') >= 0) ? (cur.page + 1) + ' / ' + cur.count : '';
   $('btn-bookmark').classList.toggle('on', cur.bookmarks.some((b) => b.page === cur.page));
   renderMarkers();
 }
@@ -1595,9 +1749,9 @@ function wireKeys() {
       case k === 'b' || k === 'B': toggleBookmark(); break;
       case k === 't' || k === 'T': togglePane(); break;
       case k === 'n' || k === 'N': cycleBrightness(); break;
-      case k === '+' || k === '=': setOpt('zoom', Math.min(4, (opt('zoom') || 1) * 1.15), true); relayout(true); break;
-      case k === '-' || k === '_': setOpt('zoom', Math.max(0.25, (opt('zoom') || 1) / 1.15), true); relayout(true); break;
-      case k === '0': setOpt('zoom', 1, true); relayout(true); break;
+      case k === '+' || k === '=': nudgeZoom(1.15); break;
+      case k === '-' || k === '_': nudgeZoom(1 / 1.15); break;
+      case k === '0': resetZoom(); break;
       default: handled = false;
     }
     if (handled) e.preventDefault();
@@ -1628,13 +1782,16 @@ async function nextBook(dir) {
 
 /* ============================ settings modal ============================ */
 
-function openModal(title, build) {
+// centred = a dialog (book info); otherwise a popover anchored under the toolbar, Aquile-style
+function openModal(title, build, centred) {
   $('modal-title').textContent = title;
+  $('modal').classList.toggle('centred', !!centred);
   const body = $('modal-body');
   body.textContent = '';
   build(body);
   $('modal').hidden = false;
 }
+function openModalCentred(title, build) { openModal(title, build, true); }
 function closeModal() { $('modal').hidden = true; }
 $('modal-close').onclick = closeModal;
 $('modal').addEventListener('mousedown', (e) => { if (e.target.id === 'modal') closeModal(); });
@@ -1686,42 +1843,116 @@ function rowCheck(body, label, hint, value, onChange) {
 
 function openSettings() {
   openModal('Settings', (body) => {
+    // ---- page themes (Aquile's grid) ----
+    body.appendChild(sec('Page themes'));
+    const grid = document.createElement('div');
+    grid.className = 'pt-grid';
+    const active = opt('pageTheme') || 'sepia';
+    for (const t of PAGE_THEMES) {
+      const b = document.createElement('button');
+      b.className = 'pt' + (active === t.id ? ' on' : '') + (t.id === 'custom' ? ' pt-custom' : '');
+      if (t.id === 'custom') {
+        for (let i = 0; i < 4; i++) b.appendChild(document.createElement('i'));
+        const s = document.createElement('span');
+        s.textContent = t.name;
+        s.style.color = '#fff';
+        s.style.textShadow = '0 1px 3px rgba(0,0,0,.7)';
+        b.appendChild(s);
+      } else {
+        b.textContent = t.name;
+        b.style.background = t.bg;
+        b.style.color = t.fg;
+      }
+      b.onclick = () => {
+        setOpt('pageTheme', t.id, true);
+        applyPageTheme();
+        syncNativeTheme();
+        grid.querySelectorAll('.pt').forEach((x) => x.classList.toggle('on', x === b));
+        customRow.hidden = t.id !== 'custom';
+      };
+      grid.appendChild(b);
+    }
+    body.appendChild(grid);
+
+    const customRow = document.createElement('div');
+    customRow.className = 'row';
+    customRow.hidden = active !== 'custom';
+    {
+      const l = document.createElement('label');
+      l.textContent = 'Custom colours';
+      const hint = document.createElement('span');
+      hint.className = 'hint';
+      hint.textContent = 'Page background and text.';
+      l.appendChild(hint);
+      const bgI = document.createElement('input');
+      bgI.type = 'color'; bgI.value = opt('customPageBg');
+      const fgI = document.createElement('input');
+      fgI.type = 'color'; fgI.value = opt('customPageFg');
+      bgI.oninput = () => { setOpt('customPageBg', bgI.value, false); applyPageTheme(); };
+      fgI.oninput = () => { setOpt('customPageFg', fgI.value, false); applyPageTheme(); };
+      customRow.append(l, bgI, fgI);
+    }
+    body.appendChild(customRow);
+
+    // ---- page layout (Aquile's two-icon picker) ----
+    body.appendChild(sec('Page layout'));
+    const pl = document.createElement('div');
+    pl.className = 'pl-grid';
+    // cols describes the diagram: one entry per column, value = number of bars drawn
+    const layouts = [
+      { id: 'cont', label: 'Scroll', cols: [6] },
+      { id: 'one', label: 'Single page', cols: [3] },
+      { id: 'two', label: 'Two pages', cols: [3, 3] },
+      { id: 'twoCover', label: 'Two + cover', cols: [3, 3], narrow: true },
+    ];
+    for (const L of layouts) {
+      const b = document.createElement('button');
+      b.className = 'pl' + (opt('pageMode') === L.id ? ' on' : '') + (L.narrow ? ' narrow' : '');
+      b.title = L.label;
+      const art = document.createElement('div');
+      art.className = 'art';
+      for (const bars of L.cols) {
+        const col = document.createElement('div');
+        for (let i = 0; i < bars; i++) col.appendChild(document.createElement('u'));
+        art.appendChild(col);
+      }
+      const cap = document.createElement('b');
+      cap.textContent = L.label;
+      b.append(art, cap);
+      b.onclick = () => {
+        setOpt('pageMode', L.id, true);
+        pl.querySelectorAll('.pl').forEach((x) => x.classList.toggle('on', x === b));
+        if (cur.book) { relayout(true); updateChrome(); }
+        toast(L.label);
+      };
+      pl.appendChild(b);
+    }
+    body.appendChild(pl);
+
     body.appendChild(sec('Appearance'));
-    rowSelect(body, 'Theme', null, S.theme, [
+    rowSelect(body, 'App theme', 'The window chrome, not the page.', S.theme, [
       ['dark', 'Dark'], ['dim', 'Dim'], ['black', 'Black (OLED)'], ['light', 'Light'], ['sepia', 'Sepia'],
     ], (v) => { S.theme = v; saveSettings(); applyTheme(); });
 
-    const pbRow = document.createElement('div');
-    pbRow.className = 'row';
-    pbRow.innerHTML = '<label>Page background<span class="hint">The surface behind each page.</span></label>';
-    const sw = document.createElement('div');
-    sw.className = 'swatches';
-    for (const c of ['', '#000000', '#111114', '#2b2b30', '#6e6e76', '#cecece', '#efe6d4', '#ffffff']) {
-      const b = document.createElement('button');
-      b.className = 'sw' + (S.pageBg === c ? ' on' : '');
-      b.style.background = c || 'linear-gradient(135deg,var(--bg-3),var(--line))';
-      b.title = c || 'Follow theme';
-      b.onclick = () => {
-        S.pageBg = c; saveSettings(); applyTheme();
-        sw.querySelectorAll('.sw').forEach((x) => x.classList.toggle('on', x === b));
-      };
-      sw.appendChild(b);
-    }
-    pbRow.appendChild(sw);
-    body.appendChild(pbRow);
+    rowSelect(body, 'Footer layout', null, S.footer, [
+      ['pages-title-progress', 'Book pages - Title - Progress'],
+      ['pages-progress', 'Book pages - Progress'],
+      ['pages', 'Book pages only'],
+      ['none', 'Hidden'],
+    ], (v) => { S.footer = v; saveSettings(); applyFooter(); });
 
     rowRange(body, 'Page gap', 'Space between pages.', S.gap, 0, 40, 2, (v) => { S.gap = v; saveSettings(); applyTheme(); if (cur.book) relayout(true); });
 
     body.appendChild(sec('Reading'));
-    rowSelect(body, 'Page mode', null, S.pageMode, [
-      ['one', 'One page'], ['two', 'Two pages'], ['twoCover', 'Two pages, cover first'], ['cont', 'Continuous scroll'],
-    ], (v) => { S.pageMode = v; saveSettings(); if (cur.book) { relayout(true); updateChrome(); } });
     rowSelect(body, 'Scroll direction', 'Continuous mode only. Horizontal gives the side-to-side feel.', S.contAxis, [
       ['v', 'Vertical'], ['h', 'Horizontal'],
     ], (v) => { S.contAxis = v; saveSettings(); if (cur.book) { relayout(true); updateChrome(); } });
     rowSelect(body, 'Fit', null, S.fitMode, [
       ['width', 'Fit width'], ['height', 'Fit height'], ['page', 'Fit whole page'], ['actual', 'Actual size'],
     ], (v) => { S.fitMode = v; saveSettings(); if (cur.book) relayout(true); });
+    rowRange(body, 'Zoom', 'Pinch the touchpad, Ctrl+scroll, or +/− and 0 to reset.',
+      Math.round((opt('zoom') || 1) * 100), 25, 400, 5,
+      (v) => { if (cur.book) setZoom(v / 100, null, null); else { S.zoom = v / 100; saveSettings(); } });
     rowCheck(body, 'Manga mode by default', 'New books open right-to-left. Books you have set by hand keep their own choice.',
       S.mangaDefault, (v) => { S.mangaDefault = v; saveSettings(); });
     rowSelect(body, 'Page number', null, S.showPageNumber, [
