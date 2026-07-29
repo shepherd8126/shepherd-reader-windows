@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shepherd Reader | Library</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body data-theme="dark" data-view="library">
+
+<!-- resize edges for the borderless frame; the host does the real work via WM_NCLBUTTONDOWN -->
+<div class="rz rz-t"    data-edge="top"></div>
+<div class="rz rz-b"    data-edge="bottom"></div>
+<div class="rz rz-l"    data-edge="left"></div>
+<div class="rz rz-r"    data-edge="right"></div>
+<div class="rz rz-tl"   data-edge="topleft"></div>
+<div class="rz rz-tr"   data-edge="topright"></div>
+<div class="rz rz-bl"   data-edge="bottomleft"></div>
+<div class="rz rz-br"   data-edge="bottomright"></div>
+
+<header id="titlebar">
+  <div id="tb-drag">
+    <img id="tb-icon" src="/icon.png" alt="">
+    <span id="tb-title">Library</span>
+    <span id="tb-sub"></span>
+  </div>
+  <div id="tb-tools">
+    <button class="tbtn" id="btn-back"      title="Back to library (Backspace)" hidden>&#8592;</button>
+    <button class="tbtn" id="btn-pagemode"  title="Page mode (P)" hidden></button>
+    <button class="tbtn" id="btn-fitmode"   title="Fit mode (F)" hidden></button>
+    <button class="tbtn" id="btn-manga"     title="Manga / right-to-left (M)" hidden>RTL</button>
+    <button class="tbtn" id="btn-axis"      title="Scroll direction" hidden></button>
+    <button class="tbtn" id="btn-bookmark"  title="Bookmark this page (B)" hidden>&#9734;</button>
+    <button class="tbtn" id="btn-toc"       title="Contents (T)" hidden>&#9776;</button>
+    <button class="tbtn" id="btn-settings"  title="Settings">&#9881;</button>
+  </div>
+  <div id="tb-win">
+    <button class="wbtn" id="w-min"  aria-label="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+    <button class="wbtn" id="w-max"  aria-label="Maximize"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7"/></svg></button>
+    <button class="wbtn danger" id="w-close" aria-label="Close"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></button>
+  </div>
+</header>
+
+<div id="shell">
+
+  <!-- ============================= LIBRARY ============================= -->
+  <section id="library">
+    <aside id="side">
+      <div class="side-head">
+        <input id="search" type="search" placeholder="Search library&hellip;" autocomplete="off" spellcheck="false">
+      </div>
+      <nav id="nav">
+        <button class="nav-item active" data-filter="all">All books <span class="cnt" id="cnt-all"></span></button>
+        <button class="nav-item" data-filter="reading">Currently reading <span class="cnt" id="cnt-reading"></span></button>
+        <button class="nav-item" data-filter="unread">Unread <span class="cnt" id="cnt-unread"></span></button>
+        <button class="nav-item" data-filter="finished">Finished <span class="cnt" id="cnt-finished"></span></button>
+        <button class="nav-item" data-filter="favorite">Favourites <span class="cnt" id="cnt-favorite"></span></button>
+      </nav>
+      <div class="side-label">Folders</div>
+      <div id="roots"></div>
+      <div class="side-foot">
+        <button class="ghost" id="btn-addfolder">Add folder</button>
+        <button class="ghost" id="btn-openfile">Open file</button>
+        <button class="ghost" id="btn-rescan">Rescan</button>
+      </div>
+    </aside>
+
+    <main id="grid-wrap">
+      <div id="lib-bar">
+        <div id="lib-count"></div>
+        <div class="spacer"></div>
+        <label class="sel">Group
+          <select id="group-by">
+            <option value="none">None</option>
+            <option value="folder">Folder</option>
+            <option value="series">Series</option>
+            <option value="author">Author</option>
+            <option value="type">Format</option>
+            <option value="status">Status</option>
+          </select>
+        </label>
+        <label class="sel">Sort
+          <select id="sort-by">
+            <option value="name">Name</option>
+            <option value="added">Date added</option>
+            <option value="lastRead">Last read</option>
+            <option value="progress">Progress</option>
+            <option value="size">Size</option>
+          </select>
+        </label>
+        <button class="tbtn" id="sort-dir" title="Reverse order">&#8593;</button>
+        <label class="sel">Size
+          <input id="tile-size" type="range" min="110" max="260" step="10" value="164">
+        </label>
+      </div>
+      <div id="grid" tabindex="0"></div>
+      <div id="empty" hidden>
+        <h2>No books yet</h2>
+        <p>Add the folder that holds your books and comics. Shepherd Reader indexes
+           PDF, EPUB, CBZ and CBR, with no limit on how many.</p>
+        <button class="primary" id="btn-addfolder2">Add folder</button>
+      </div>
+    </main>
+  </section>
+
+  <!-- ============================= READER ============================= -->
+  <section id="reader" hidden>
+    <div id="stage" tabindex="0">
+      <div id="surface"></div>
+      <div id="dim"></div>
+      <div id="tapzones">
+        <div class="tz tz-prev" data-tap="prev"></div>
+        <div class="tz tz-mid"  data-tap="mid"></div>
+        <div class="tz tz-next" data-tap="next"></div>
+      </div>
+      <div id="loading" hidden><div class="spin"></div><span id="loading-text">Opening&hellip;</span></div>
+      <div id="reader-error" hidden></div>
+    </div>
+
+    <!-- history-marker scrollbar: gold breadcrumbs of where you've been (Comics++) -->
+    <div id="scrollbar">
+      <div id="sb-track">
+        <div id="sb-progress"></div>
+        <div id="sb-markers"></div>
+        <div id="sb-thumb"></div>
+      </div>
+      <div id="sb-readout"><span id="sb-page">1</span> / <span id="sb-total">1</span></div>
+    </div>
+
+    <aside id="tocpane" hidden>
+      <div class="pane-head">
+        <div class="pane-tabs">
+          <button class="ptab active" data-pane="toc">Contents</button>
+          <button class="ptab" data-pane="marks">Bookmarks</button>
+          <button class="ptab" data-pane="thumbs">Pages</button>
+        </div>
+        <button class="tbtn" id="toc-close">&#215;</button>
+      </div>
+      <div class="pane-body" id="pane-toc"></div>
+      <div class="pane-body" id="pane-marks" hidden></div>
+      <div class="pane-body" id="pane-thumbs" hidden></div>
+    </aside>
+  </section>
+</div>
+
+<!-- ============================= SETTINGS ============================= -->
+<div id="modal" hidden>
+  <div id="modal-card">
+    <div class="modal-head">
+      <h2 id="modal-title">Settings</h2>
+      <button class="tbtn" id="modal-close">&#215;</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+  </div>
+</div>
+
+<div id="toast" hidden></div>
+
+<script src="/lib/pdf.min.js"></script>
+<script src="/app.js"></script>
+<script src="/update-banner.js"></script>
+</body>
+</html>

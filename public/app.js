@@ -1,0 +1,1686 @@
+/* Shepherd Reader — UI.
+ *
+ * One virtualized page pipeline serves both PDF and comic archives. Each format supplies a
+ * small "source" adapter (count, natural page size, render, unload) and the pipeline handles
+ * layout, the preload window, active unloading and render cancellation. That combination is
+ * what makes a 900-page PDF and a 400-page CBZ scroll the same way:
+ *
+ *   - every page gets a correctly-sized placeholder up front, so the scrollbar is stable
+ *     from the moment the book opens and never jumps as bitmaps land;
+ *   - only pages inside [visible - preloadBefore, visible + preloadAfter] hold a bitmap;
+ *   - pages leaving that window are released and their in-flight decode is cancelled.
+ *
+ * EPUB is flowed text, not bitmaps, so it takes a separate, simpler path.
+ */
+'use strict';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/lib/pdf.worker.min.js';
+
+/* ============================ host bridge ============================ */
+
+const host = {
+  send(msg) { try { window.chrome.webview.postMessage(msg); } catch (_) {} },
+  win(action, edge) { this.send({ cmd: 'win', action, edge }); },
+  pickFolder() { this.send({ cmd: 'pickFolder' }); },
+  pickFile() { this.send({ cmd: 'pickFile' }); },
+  keepAwake(on) { this.send({ cmd: 'keepAwake', on: !!on }); },
+  theme(bg, fg) { this.send({ cmd: 'theme', bg, fg }); },
+};
+
+document.getElementById('w-min').onclick = () => host.win('min');
+document.getElementById('w-max').onclick = () => host.win('max');
+document.getElementById('w-close').onclick = () => host.win('close');
+document.getElementById('tb-drag').addEventListener('mousedown', (e) => {
+  if (e.button === 0 && e.target.closest('#tb-drag')) host.win('drag');
+});
+document.getElementById('tb-drag').addEventListener('dblclick', () => host.win('max'));
+document.querySelectorAll('.rz').forEach((el) => {
+  el.addEventListener('mousedown', (e) => { if (e.button === 0) host.win('resize', el.dataset.edge); });
+});
+window.__winState = (s) => document.body.classList.toggle('maximized', s === 'max');
+
+function syncNativeTheme() {
+  const cs = getComputedStyle(document.body);
+  const parse = (v) => {
+    const m = (v || '').match(/(\d+),\s*(\d+),\s*(\d+)/);
+    if (m) return [+m[1], +m[2], +m[3]];
+    const h = (v || '').trim().match(/^#([0-9a-f]{6})$/i);
+    if (h) return [parseInt(h[1].slice(0, 2), 16), parseInt(h[1].slice(2, 4), 16), parseInt(h[1].slice(4, 6), 16)];
+    return [24, 24, 27];
+  };
+  host.theme(parse(cs.getPropertyValue('--bg')), parse(cs.getPropertyValue('--fg')));
+}
+
+/* ============================ api ============================ */
+
+const api = {
+  async get(url) { const r = await fetch(url); if (!r.ok) throw new Error(r.status + ' ' + url); return r.json(); },
+  async post(url, body) {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (!r.ok && r.status !== 204) throw new Error(r.status + ' ' + url);
+    return r.status === 204 ? null : r.json().catch(() => null);
+  },
+  async postRaw(url, blob) {
+    await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+  },
+};
+
+/* ============================ settings ============================ */
+
+const DEFAULTS = {
+  theme: 'dark',
+  pageMode: 'one',            // one | two | twoCover | cont
+  contAxis: 'v',              // v | h   (horizontal continuous is the Comics++ feel)
+  fitMode: 'width',           // width | height | page | actual
+  zoom: 1,
+  gap: 12,
+  mangaDefault: false,
+  preloadBefore: 2,
+  preloadAfter: 4,
+  quality: 'balanced',        // crisp | balanced | light  (Cover's three-way trade)
+  brightness: 0,              // 0..0.75 virtual dim
+  pageBg: '',                 // '' = follow theme
+  showPageNumber: 'on',       // on | fade | off
+  historyMarkers: 12,
+  keepAwake: true,
+  animations: true,
+  epubFontSize: 17,
+  epubLineHeight: 1.65,
+  epubWidth: 44,
+  tileSize: 164,
+  groupBy: 'none',
+  sortBy: 'name',
+  sortDesc: false,
+};
+
+let S = Object.assign({}, DEFAULTS);
+let saveTimer = null;
+
+function saveSettings() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => api.post('/api/settings', S).catch(() => {}), 250);
+}
+
+// Global setting, overridable per book — Comics++'s two-tier model. A per-book value only
+// exists once the user changes something while that book is open.
+function opt(key) {
+  if (cur.book && cur.book.settings && cur.book.settings[key] !== undefined) return cur.book.settings[key];
+  return S[key];
+}
+function setOpt(key, val, perBook) {
+  if (perBook && cur.book) {
+    cur.book.settings = cur.book.settings || {};
+    cur.book.settings[key] = val;
+    patchBook(cur.book.id, { settings: { [key]: val } });
+  } else {
+    S[key] = val;
+    saveSettings();
+  }
+}
+
+function applyTheme() {
+  document.body.dataset.theme = S.theme;
+  document.body.style.setProperty('--gap', opt('gap') + 'px');
+  const bg = opt('pageBg');
+  if (bg) document.body.style.setProperty('--page-bg', bg);
+  else document.body.style.removeProperty('--page-bg');
+  document.getElementById('dim').style.opacity = String(opt('brightness') || 0);
+  syncNativeTheme();
+}
+
+/* ============================ state ============================ */
+
+let lib = { books: [], roots: [], shelves: [], rarAvailable: true };
+const byId = new Map();
+let filter = 'all';
+let activeRoot = null;
+let query = '';
+
+const cur = {
+  book: null,
+  source: null,      // PdfSource | ComicSource | null
+  epub: null,
+  count: 0,
+  page: 0,
+  pages: [],         // { el, w, h, state, token, task }
+  scale: 1,
+  rtl: false,
+  mode: 'paged',     // paged | cont-v | cont-h
+  token: 0,
+  history: [],
+  bookmarks: [],
+  toc: [],
+};
+
+const $ = (id) => document.getElementById(id);
+const surface = $('surface');
+const stage = $('stage');
+
+function toast(msg, ms) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { t.hidden = true; }, ms || 2200);
+}
+
+/* ============================ boot ============================ */
+
+(async function boot() {
+  try { S = Object.assign({}, DEFAULTS, await api.get('/api/settings')); } catch (_) {}
+  applyTheme();
+  $('group-by').value = S.groupBy;
+  $('sort-by').value = S.sortBy;
+  $('tile-size').value = S.tileSize;
+  $('sort-dir').textContent = S.sortDesc ? '↓' : '↑';
+  await reloadLibrary();
+  if (lib.initialId) openBook(lib.initialId);
+  wireLibrary();
+  wireReader();
+  wireKeys();
+})();
+
+async function reloadLibrary() {
+  lib = await api.get('/api/library');
+  byId.clear();
+  for (const b of lib.books) byId.set(b.id, b);
+  renderRoots();
+  renderCounts();
+  renderGrid();
+}
+
+/* ============================ library view ============================ */
+
+function wireLibrary() {
+  $('btn-addfolder').onclick = () => host.pickFolder();
+  $('btn-addfolder2').onclick = () => host.pickFolder();
+  $('btn-openfile').onclick = () => host.pickFile();
+  $('btn-rescan').onclick = doScan;
+
+  $('search').addEventListener('input', (e) => { query = e.target.value.trim().toLowerCase(); renderGrid(); });
+  document.querySelectorAll('.nav-item').forEach((b) => {
+    b.onclick = () => {
+      document.querySelectorAll('.nav-item').forEach((x) => x.classList.toggle('active', x === b));
+      filter = b.dataset.filter; activeRoot = null; renderRoots(); renderGrid();
+    };
+  });
+  $('group-by').onchange = (e) => { S.groupBy = e.target.value; saveSettings(); renderGrid(); };
+  $('sort-by').onchange = (e) => { S.sortBy = e.target.value; saveSettings(); renderGrid(); };
+  $('sort-dir').onclick = () => {
+    S.sortDesc = !S.sortDesc; saveSettings();
+    $('sort-dir').textContent = S.sortDesc ? '↓' : '↑';
+    renderGrid();
+  };
+  $('tile-size').oninput = (e) => {
+    S.tileSize = +e.target.value; $('grid').style.setProperty('--tile', S.tileSize + 'px');
+  };
+  $('tile-size').onchange = saveSettings;
+  $('btn-settings').onclick = openSettings;
+}
+
+async function doScan() {
+  toast('Scanning…', 60000);
+  try {
+    const r = await api.post('/api/scan');
+    await reloadLibrary();
+    const bits = [];
+    if (r.added) bits.push(r.added + ' added');
+    if (r.restored) bits.push(r.restored + ' restored');
+    if (r.missing) bits.push(r.missing + ' missing');
+    toast(bits.length ? bits.join(', ') : 'Library up to date (' + lib.count + ' books)');
+  } catch (_) { toast('Scan failed'); }
+}
+
+window.__folderAdded = async () => { await doScan(); };
+window.__externalOpen = async (path) => {
+  await reloadLibrary();
+  const b = lib.books.find((x) => x.path === path);
+  if (b) openBook(b.id);
+};
+
+function renderRoots() {
+  const box = $('roots');
+  box.textContent = '';
+  for (const r of lib.roots) {
+    const el = document.createElement('div');
+    el.className = 'root' + (activeRoot === r.path ? ' active' : '');
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = r.path.split('\\').filter(Boolean).pop() || r.path;
+    nm.title = r.path;
+    const x = document.createElement('button');
+    x.className = 'x'; x.textContent = '×'; x.title = 'Remove from library';
+    x.onclick = async (e) => {
+      e.stopPropagation();
+      await api.post('/api/removeroot?path=' + encodeURIComponent(r.path));
+      await reloadLibrary();
+    };
+    el.append(nm, x);
+    el.onclick = () => {
+      activeRoot = activeRoot === r.path ? null : r.path;
+      filter = 'all';
+      document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.filter === 'all'));
+      renderRoots(); renderGrid();
+    };
+    box.appendChild(el);
+  }
+}
+
+function renderCounts() {
+  const bs = lib.books;
+  $('cnt-all').textContent = bs.length || '';
+  $('cnt-reading').textContent = bs.filter((b) => b.status === 1).length || '';
+  $('cnt-unread').textContent = bs.filter((b) => b.status === 0).length || '';
+  $('cnt-finished').textContent = bs.filter((b) => b.status === 2).length || '';
+  $('cnt-favorite').textContent = bs.filter((b) => b.favorite).length || '';
+}
+
+function visibleBooks() {
+  let out = lib.books.filter((b) => !b.hidden);
+  if (activeRoot) out = out.filter((b) => b.path.toLowerCase().startsWith(activeRoot.toLowerCase()));
+  if (filter === 'reading') out = out.filter((b) => b.status === 1);
+  else if (filter === 'unread') out = out.filter((b) => b.status === 0);
+  else if (filter === 'finished') out = out.filter((b) => b.status === 2);
+  else if (filter === 'favorite') out = out.filter((b) => b.favorite);
+  if (query) {
+    out = out.filter((b) =>
+      b.title.toLowerCase().includes(query) ||
+      (b.author || '').toLowerCase().includes(query) ||
+      (b.series || '').toLowerCase().includes(query) ||
+      b.name.toLowerCase().includes(query));
+  }
+  const dir = S.sortDesc ? -1 : 1;
+  const key = S.sortBy;
+  out.sort((a, b) => {
+    let r = 0;
+    if (key === 'name') r = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+    else if (key === 'size') r = a.size - b.size;
+    else if (key === 'progress') r = a.progress - b.progress;
+    else r = (a[key] || 0) - (b[key] || 0);
+    if (r === 0) r = a.title.localeCompare(b.title, undefined, { numeric: true });
+    return r * dir;
+  });
+  return out;
+}
+
+function groupKey(b) {
+  switch (S.groupBy) {
+    case 'folder': { const p = b.path.split('\\'); p.pop(); return p.pop() || 'Root'; }
+    case 'series': return b.series || 'Standalone';
+    case 'author': return b.author || 'Unknown author';
+    case 'type': return b.type.toUpperCase();
+    case 'status': return ['Unread', 'Currently reading', 'Finished'][b.status] || 'Unread';
+    default: return null;
+  }
+}
+
+function renderGrid() {
+  const grid = $('grid');
+  const books = visibleBooks();
+  grid.style.setProperty('--tile', S.tileSize + 'px');
+  $('lib-count').textContent = books.length
+    ? books.length.toLocaleString() + (books.length === lib.books.length ? ' books' : ' of ' + lib.books.length.toLocaleString())
+    : '';
+  $('empty').hidden = lib.books.length > 0;
+  grid.textContent = '';
+  if (!books.length) return;
+
+  if (S.groupBy === 'none') {
+    grid.appendChild(tileGrid(books));
+  } else {
+    const groups = new Map();
+    for (const b of books) {
+      const k = groupKey(b);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(b);
+    }
+    const names = [...groups.keys()].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
+    for (const n of names) {
+      const h = document.createElement('div');
+      h.className = 'group-h';
+      h.textContent = n + '  ·  ' + groups.get(n).length;
+      grid.append(h, tileGrid(groups.get(n)));
+    }
+  }
+  observeCovers();
+}
+
+function tileGrid(books) {
+  const wrap = document.createElement('div');
+  wrap.className = 'tiles';
+  for (const b of books) wrap.appendChild(tile(b));
+  return wrap;
+}
+
+function tile(b) {
+  const el = document.createElement('div');
+  el.className = 'tile' + (b.missing ? ' missing' : '');
+  el.dataset.id = b.id;
+  el.title = b.path;
+
+  const art = document.createElement('div');
+  art.className = 'art';
+  if (b.color) art.style.background = b.color;
+  const ph = document.createElement('div');
+  ph.className = 'ph';
+  ph.textContent = b.title;
+  art.appendChild(ph);
+
+  const badge = document.createElement('span');
+  badge.className = 'badge';
+  badge.textContent = b.type;
+  art.appendChild(badge);
+
+  if (b.favorite) {
+    const f = document.createElement('span');
+    f.className = 'fav'; f.textContent = '★';
+    art.appendChild(f);
+  }
+  if (b.progress > 0 && b.status !== 2) {
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const i = document.createElement('i');
+    i.style.width = Math.max(2, Math.round(b.progress * 100)) + '%';
+    bar.appendChild(i);
+    art.appendChild(bar);
+  }
+  if (b.status === 2) {
+    const d = document.createElement('div');
+    d.className = 'done'; d.textContent = '✓';
+    art.appendChild(d);
+  }
+
+  const t = document.createElement('div');
+  t.className = 't';
+  t.textContent = b.series && b.seriesIndex >= 0 ? b.title : b.title;
+  const a = document.createElement('div');
+  a.className = 'a';
+  a.textContent = b.author || (b.missing ? 'file missing' : '');
+
+  el.append(art, t, a);
+  el.onclick = () => { if (b.missing) toast('That file is no longer at ' + b.path); else openBook(b.id); };
+  el.oncontextmenu = (e) => { e.preventDefault(); bookMenu(b); };
+  return el;
+}
+
+/* Covers load lazily as tiles scroll into view. Archives and EPUBs are decoded by the host;
+ * PDFs cannot be (no rasterizer in the host process), so page 1 is rendered here with
+ * PDF.js and POSTed back to be cached — a one-time cost per book. */
+let coverObserver = null;
+const coverQueue = [];
+let coverBusy = 0;
+
+function observeCovers() {
+  if (coverObserver) coverObserver.disconnect();
+  coverObserver = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      coverObserver.unobserve(en.target);
+      queueCover(en.target);
+    }
+  }, { root: $('grid'), rootMargin: '400px' });
+  document.querySelectorAll('.tile').forEach((t) => coverObserver.observe(t));
+}
+
+function queueCover(tileEl) {
+  coverQueue.push(tileEl);
+  pumpCovers();
+}
+
+function pumpCovers() {
+  while (coverBusy < 3 && coverQueue.length) {
+    const t = coverQueue.shift();
+    coverBusy++;
+    loadCover(t).finally(() => { coverBusy--; pumpCovers(); });
+  }
+}
+
+async function loadCover(tileEl) {
+  const b = byId.get(tileEl.dataset.id);
+  if (!b || b.missing) return;
+  const art = tileEl.querySelector('.art');
+  if (!art || art.querySelector('img')) return;
+
+  const show = (src) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => { art.querySelector('.ph')?.remove(); art.insertBefore(img, art.firstChild); };
+    img.src = src;
+  };
+
+  const url = '/api/cover?id=' + encodeURIComponent(b.id);
+  try {
+    const head = await fetch(url, { method: 'GET' });
+    if (head.ok) { show(url); return; }
+  } catch (_) { return; }
+
+  if (b.type !== 'pdf') return;
+  try {
+    const doc = await pdfjsLib.getDocument({ url: '/api/pdf?id=' + encodeURIComponent(b.id), rangeChunkSize: 262144 }).promise;
+    const page = await doc.getPage(1);
+    const vp1 = page.getViewport({ scale: 1 });
+    const scale = Math.min(2, 420 / vp1.width);
+    const vp = page.getViewport({ scale });
+    const cv = document.createElement('canvas');
+    cv.width = Math.floor(vp.width); cv.height = Math.floor(vp.height);
+    await page.render({ canvasContext: cv.getContext('2d', { alpha: false }), viewport: vp }).promise;
+    const color = dominantColor(cv);
+    const blob = await new Promise((res) => cv.toBlob(res, 'image/png'));
+    if (blob) {
+      await api.postRaw(url + '&color=' + encodeURIComponent(color), blob);
+      b.hasCover = true; b.color = color;
+      show(URL.createObjectURL(blob));
+    }
+    doc.destroy();
+  } catch (_) { /* a cover is cosmetic — never surface a failure */ }
+}
+
+// Average the cover down to one colour, used as the tile background before the image lands.
+// Aquile stores this per book as DominantColor; same idea.
+function dominantColor(canvas) {
+  try {
+    const s = document.createElement('canvas');
+    s.width = 16; s.height = 24;
+    const c = s.getContext('2d');
+    c.drawImage(canvas, 0, 0, 16, 24);
+    const d = c.getImageData(0, 0, 16, 24).data;
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; }
+    const h = (v) => Math.round(v / n).toString(16).padStart(2, '0');
+    return '#' + h(r) + h(g) + h(b);
+  } catch (_) { return '#3f4a8c'; }
+}
+
+function bookMenu(b) {
+  openModal(b.title, (body) => {
+    const rows = [
+      ['Favourite', 'checkbox', b.favorite, (v) => { b.favorite = v; patchBook(b.id, { favorite: v }); renderCounts(); renderGrid(); }],
+      ['Manga / right-to-left', 'checkbox', b.isManga, (v) => { b.isManga = v; b.isMangaSet = true; patchBook(b.id, { isManga: v }); }],
+    ];
+    for (const [label, , val, fn] of rows) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const l = document.createElement('label'); l.textContent = label;
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!val;
+      cb.onchange = () => fn(cb.checked);
+      row.append(l, cb); body.appendChild(row);
+    }
+
+    body.appendChild(sec('Status'));
+    const st = document.createElement('div'); st.className = 'row';
+    const stl = document.createElement('label'); stl.textContent = 'Read status';
+    const sels = document.createElement('select');
+    ['Unread', 'Currently reading', 'Finished'].forEach((n, i) => {
+      const o = document.createElement('option'); o.value = String(i); o.textContent = n; sels.appendChild(o);
+    });
+    sels.value = String(b.status);
+    sels.onchange = () => { b.status = +sels.value; patchBook(b.id, { status: b.status }); renderCounts(); renderGrid(); };
+    st.append(stl, sels); body.appendChild(st);
+
+    body.appendChild(sec('Details'));
+    for (const [k, label] of [['title', 'Title'], ['author', 'Author'], ['series', 'Series']]) {
+      const row = document.createElement('div'); row.className = 'row';
+      const l = document.createElement('label'); l.textContent = label;
+      const inp = document.createElement('input'); inp.type = 'text'; inp.value = b[k] || '';
+      inp.onchange = () => { b[k] = inp.value; patchBook(b.id, { [k]: inp.value }); renderGrid(); };
+      row.append(l, inp); body.appendChild(row);
+    }
+
+    const info = document.createElement('div');
+    info.className = 'row';
+    info.innerHTML = '<label style="color:var(--fg-faint);font-size:11px">' +
+      escapeHtml(b.path) + '<span class="hint">' + fmtSize(b.size) +
+      (b.pages > 0 ? ' · ' + b.pages + ' pages' : '') + '</span></label>';
+    body.appendChild(info);
+
+    const acts = document.createElement('div');
+    acts.className = 'row';
+    const rev = document.createElement('button'); rev.className = 'ghost'; rev.textContent = 'Show in Explorer';
+    rev.onclick = () => api.post('/api/reveal?id=' + encodeURIComponent(b.id));
+    const rm = document.createElement('button'); rm.className = 'ghost'; rm.textContent = 'Remove from library';
+    rm.onclick = async () => {
+      await api.post('/api/book/forget?id=' + encodeURIComponent(b.id));
+      closeModal(); await reloadLibrary();
+    };
+    acts.append(rev, rm); body.appendChild(acts);
+  });
+}
+
+function patchBook(id, patch) {
+  return api.post('/api/book?id=' + encodeURIComponent(id), patch).catch(() => {});
+}
+
+function sec(text) { const d = document.createElement('div'); d.className = 'sec'; d.textContent = text; return d; }
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function fmtSize(n) {
+  if (!n) return '';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i ? v.toFixed(1) : v) + ' ' + u[i];
+}
+
+/* ============================ page sources ============================ */
+
+// A PDF, via PDF.js. Range-served by the host so a 200 MB book streams.
+class PdfSource {
+  constructor(doc) { this.doc = doc; this.count = doc.numPages; this.sizes = new Map(); }
+
+  static async open(book) {
+    const doc = await pdfjsLib.getDocument({
+      url: '/api/pdf?id=' + encodeURIComponent(book.id),
+      rangeChunkSize: 262144,
+      disableAutoFetch: true,
+      disableStream: false,
+    }).promise;
+    return new PdfSource(doc);
+  }
+
+  async natural(i) {
+    if (this.sizes.has(i)) return this.sizes.get(i);
+    const page = await this.doc.getPage(i + 1);
+    const vp = page.getViewport({ scale: 1 });
+    const s = { w: vp.width, h: vp.height };
+    this.sizes.set(i, s);
+    return s;
+  }
+
+  async render(i, el, w, h, slot) {
+    const page = await this.doc.getPage(i + 1);
+    if (slot.token !== cur.token || slot.gen !== slot.liveGen) return;
+    const vp1 = page.getViewport({ scale: 1 });
+    const scale = w / vp1.width;
+    const vp = page.getViewport({ scale });
+
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const budget = qualityBudget();
+    if (vp.width * dpr * vp.height * dpr > budget) {
+      dpr = Math.max(0.6, Math.sqrt(budget / (vp.width * vp.height)));
+    }
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.floor(vp.width * dpr));
+    cv.height = Math.max(1, Math.floor(vp.height * dpr));
+    cv.style.width = '100%'; cv.style.height = '100%';
+    const ctx = cv.getContext('2d', { alpha: false });
+    const task = page.render({
+      canvasContext: ctx, viewport: vp,
+      transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null,
+    });
+    slot.task = task;
+    await task.promise;
+    slot.task = null;
+    if (slot.token !== cur.token || slot.gen !== slot.liveGen) return;
+
+    el.querySelector('canvas')?.remove();
+    el.insertBefore(cv, el.firstChild);
+    el.style.setProperty('--scale-factor', String(scale));
+    await this.textLayer(el, page, vp);
+  }
+
+  async textLayer(el, page, vp) {
+    try {
+      el.querySelector('.textlayer')?.remove();
+      const tl = document.createElement('div');
+      tl.className = 'textlayer';
+      el.appendChild(tl);
+      const tc = await page.getTextContent();
+      const divs = [];
+      const t = pdfjsLib.renderTextLayer({ textContentSource: tc, textContent: tc, container: tl, viewport: vp, textDivs: divs });
+      await (t && t.promise ? t.promise : t);
+    } catch (_) { /* selection is a bonus; never fail a page over it */ }
+  }
+
+  unload(i, el, slot) {
+    if (slot.task) { try { slot.task.cancel(); } catch (_) {} slot.task = null; }
+    el.querySelector('canvas')?.remove();
+    el.querySelector('.textlayer')?.remove();
+  }
+
+  async outline() {
+    try {
+      const ol = await this.doc.getOutline();
+      if (!ol || !ol.length) return [];
+      const out = [];
+      const walk = async (items, depth) => {
+        for (const it of items) {
+          let page = -1;
+          try {
+            const dest = typeof it.dest === 'string' ? await this.doc.getDestination(it.dest) : it.dest;
+            if (dest && dest[0]) page = await this.doc.getPageIndex(dest[0]);
+          } catch (_) {}
+          out.push({ label: it.title || '', page, depth });
+          if (it.items && it.items.length && depth < 5) await walk(it.items, depth + 1);
+        }
+      };
+      await walk(ol, 0);
+      return out;
+    } catch (_) { return []; }
+  }
+
+  destroy() { try { this.doc.destroy(); } catch (_) {} }
+}
+
+// A comic archive. Pages are plain images served by the host, so a page "render" is an
+// <img> decode we can abandon by dropping the element.
+class ComicSource {
+  constructor(book, meta) {
+    this.book = book;
+    this.count = meta.count;
+    this.names = meta.pages || [];
+    this.aspect = 1.5;          // corrected from the first page that lands
+    this.gotAspect = false;
+    this.sizes = new Map();
+  }
+
+  static async open(book) {
+    const meta = await api.get('/api/comic?id=' + encodeURIComponent(book.id));
+    if (meta.error) throw new Error(meta.error);
+    return new ComicSource(book, meta);
+  }
+
+  url(i) { return '/api/page?id=' + encodeURIComponent(this.book.id) + '&i=' + i; }
+
+  async natural(i) {
+    if (this.sizes.has(i)) return this.sizes.get(i);
+    // Image dimensions aren't known until a decode happens. Estimating from the first page
+    // keeps placeholders correct for the overwhelmingly common uniform-size comic, and each
+    // page corrects itself the moment it actually loads.
+    return { w: 1000, h: Math.round(1000 * this.aspect) };
+  }
+
+  render(i, el, w, h, slot) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.decoding = 'async';
+      img.alt = '';
+      slot.img = img;
+      img.onload = () => {
+        if (slot.token !== cur.token || slot.gen !== slot.liveGen) { resolve(); return; }
+        const nw = img.naturalWidth, nh = img.naturalHeight;
+        if (nw && nh) {
+          this.sizes.set(i, { w: nw, h: nh });
+          if (!this.gotAspect) { this.aspect = nh / nw; this.gotAspect = true; }
+          const want = Math.round(w * (nh / nw));
+          if (Math.abs(want - h) > 2) { el.style.height = want + 'px'; scheduleMeasure(); }
+        }
+        el.querySelector('img')?.remove();
+        el.insertBefore(img, el.firstChild);
+        resolve();
+      };
+      img.onerror = () => resolve();
+      img.src = this.url(i);
+    });
+  }
+
+  unload(i, el, slot) {
+    if (slot.img) { slot.img.src = ''; slot.img = null; }   // abandons an in-flight decode
+    el.querySelector('img')?.remove();
+  }
+
+  thumbUrl(i) { return this.url(i); }
+  async outline() { return []; }
+  destroy() {}
+}
+
+function qualityBudget() {
+  switch (opt('quality')) {
+    case 'crisp': return 24e6;
+    case 'light': return 6e6;
+    default: return 12e6;
+  }
+}
+
+/* ============================ reader ============================ */
+
+function wireReader() {
+  $('btn-back').onclick = closeBook;
+  $('btn-toc').onclick = togglePane;
+  $('toc-close').onclick = togglePane;
+  $('btn-bookmark').onclick = toggleBookmark;
+  $('btn-manga').onclick = () => { setRtl(!cur.rtl); };
+  $('btn-pagemode').onclick = cyclePageMode;
+  $('btn-fitmode').onclick = cycleFitMode;
+  $('btn-axis').onclick = () => {
+    setOpt('contAxis', opt('contAxis') === 'v' ? 'h' : 'v', true);
+    relayout(true);
+    updateChrome();
+  };
+
+  document.querySelectorAll('.ptab').forEach((t) => {
+    t.onclick = () => {
+      document.querySelectorAll('.ptab').forEach((x) => x.classList.toggle('active', x === t));
+      $('pane-toc').hidden = t.dataset.pane !== 'toc';
+      $('pane-marks').hidden = t.dataset.pane !== 'marks';
+      $('pane-thumbs').hidden = t.dataset.pane !== 'thumbs';
+      if (t.dataset.pane === 'thumbs') renderThumbs();
+      if (t.dataset.pane === 'marks') renderMarks();
+    };
+  });
+
+  $('tapzones').addEventListener('click', (e) => {
+    const z = e.target.closest('.tz');
+    if (!z) return;
+    if (z.dataset.tap === 'prev') step(-1);
+    else if (z.dataset.tap === 'next') step(1);
+  });
+
+  surface.addEventListener('scroll', onScroll, { passive: true });
+  // In horizontal continuous mode a vertical wheel should scroll the row — that is the
+  // gesture that makes Comics++ feel right on a laptop trackpad.
+  surface.addEventListener('wheel', (e) => {
+    if (cur.mode !== 'cont-h') return;
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    surface.scrollLeft += (cur.rtl ? -1 : 1) * e.deltaY;
+    e.preventDefault();
+  }, { passive: false });
+
+  const track = $('sb-track');
+  const seekAt = (clientX) => {
+    const r = track.getBoundingClientRect();
+    let f = (clientX - r.left) / Math.max(1, r.width);
+    f = Math.min(1, Math.max(0, f));
+    if (cur.rtl && cur.mode === 'cont-h') f = 1 - f;
+    gotoPage(Math.round(f * (cur.count - 1)), true);
+  };
+  track.addEventListener('mousedown', (e) => {
+    seekAt(e.clientX);
+    const mv = (ev) => seekAt(ev.clientX);
+    const up = () => { window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', mv);
+    window.addEventListener('mouseup', up);
+  });
+
+  window.addEventListener('resize', () => { if (cur.book) relayout(false); });
+}
+
+async function openBook(id) {
+  const b = byId.get(id);
+  if (!b) return;
+  cur.book = b;
+  cur.token++;
+  document.body.dataset.view = 'reader';
+  $('loading').hidden = false;
+  $('reader-error').hidden = true;
+  $('loading-text').textContent = 'Opening ' + b.title + '…';
+  surface.textContent = '';
+  cur.pages = [];
+  cur.rtl = b.isMangaSet ? b.isManga : !!S.mangaDefault;
+  document.title = b.title + ' — Shepherd Reader';
+  $('tb-title').textContent = b.title;
+  $('tb-sub').textContent = '';
+  applyTheme();
+  if (opt('keepAwake')) host.keepAwake(true);
+
+  api.post('/api/book/opened?id=' + encodeURIComponent(id)).catch(() => {});
+  loadAnnots(id);
+
+  try {
+    if (b.type === 'pdf') {
+      cur.source = await PdfSource.open(b);
+      cur.epub = null;
+      cur.count = cur.source.count;
+      await buildPages();
+      cur.toc = await cur.source.outline();
+    } else if (b.type === 'epub') {
+      await openEpub(b);
+    } else {
+      cur.source = await ComicSource.open(b);
+      cur.epub = null;
+      cur.count = cur.source.count;
+      await buildPages();
+      cur.toc = [];
+    }
+  } catch (e) {
+    $('loading').hidden = true;
+    const err = $('reader-error');
+    err.hidden = false;
+    err.textContent = 'Could not open this book: ' + (e && e.message ? e.message : 'unknown error');
+    if (b.type === 'cbr' && !lib.rarAvailable) {
+      err.textContent = 'Opening .cbr needs WinRAR or 7-Zip installed. Everything else works without it.';
+    }
+    updateChrome();
+    return;
+  }
+
+  $('loading').hidden = true;
+  if (b.pages !== cur.count) { b.pages = cur.count; patchBook(b.id, { pages: cur.count }); }
+  updateChrome();
+  renderToc();
+  gotoPage(Math.min(b.currentPage || 0, Math.max(0, cur.count - 1)), true);
+}
+
+function closeBook() {
+  saveProgress(true);
+  cur.token++;
+  if (cur.source) { cur.source.destroy(); cur.source = null; }
+  cur.epub = null;
+  cur.pages = [];
+  surface.textContent = '';
+  cur.book = null;
+  host.keepAwake(false);
+  document.body.dataset.view = 'library';
+  document.body.classList.remove('pane-open');
+  $('tocpane').hidden = true;
+  document.title = 'Shepherd Reader | Library';
+  $('tb-title').textContent = 'Library';
+  $('tb-sub').textContent = '';
+  applyTheme();
+  updateChrome();
+  renderCounts();
+  renderGrid();
+}
+
+// Mode resolution: the four page modes collapse to three surface layouts.
+function resolveMode() {
+  const pm = opt('pageMode');
+  if (pm === 'cont') return opt('contAxis') === 'h' ? 'cont-h' : 'cont-v';
+  return 'paged';
+}
+
+function perScreen() {
+  const pm = opt('pageMode');
+  return (pm === 'two' || pm === 'twoCover') ? 2 : 1;
+}
+
+async function buildPages() {
+  cur.mode = resolveMode();
+  surface.dataset.mode = cur.mode;
+  surface.dataset.rtl = cur.rtl ? '1' : '0';
+  surface.textContent = '';
+  cur.pages = [];
+
+  const first = await cur.source.natural(0);
+  const box = fitBox(first);
+
+  for (let i = 0; i < cur.count; i++) {
+    const el = document.createElement('div');
+    el.className = 'pg pending';
+    el.dataset.i = String(i);
+    el.style.width = box.w + 'px';
+    el.style.height = box.h + 'px';
+    if (opt('showPageNumber') !== 'off') {
+      const n = document.createElement('span');
+      n.className = 'pnum';
+      n.textContent = String(i + 1);
+      el.appendChild(n);
+    }
+    cur.pages.push({ el, state: 'idle', token: cur.token, gen: 0, liveGen: 0, task: null, img: null });
+    if (cur.mode !== 'paged') surface.appendChild(el);
+  }
+  if (cur.mode === 'paged') renderPagedSlots();
+  sweep();
+}
+
+// Fit the natural page size into the stage, honouring fit mode and zoom.
+function fitBox(nat) {
+  const availW = Math.max(80, stage.clientWidth - opt('gap') * 2);
+  const availH = Math.max(80, stage.clientHeight - opt('gap') * 2);
+  const cols = cur.mode === 'paged' ? perScreen() : 1;
+  const w1 = (availW - (cols - 1) * 2) / cols;
+  const zoom = opt('zoom') || 1;
+  const ar = nat.h / nat.w;
+  let w;
+  switch (opt('fitMode')) {
+    case 'height': w = availH / ar; break;
+    case 'page': w = Math.min(w1, availH / ar); break;
+    case 'actual': w = nat.w; break;
+    default: w = w1;
+  }
+  if (cur.mode === 'cont-h' && opt('fitMode') === 'width') w = availH / ar;  // a row scrolls sideways: fit the height
+  w = Math.max(40, w * zoom);
+  return { w: Math.round(w), h: Math.round(w * ar) };
+}
+
+let measureTimer = null;
+function scheduleMeasure() {
+  clearTimeout(measureTimer);
+  measureTimer = setTimeout(() => { if (cur.book) sweep(); }, 80);
+}
+
+async function relayout(keepPage) {
+  if (!cur.book || !cur.source) return;
+  const page = cur.page;
+  cur.token++;
+  await buildPages();
+  updateChrome();
+  gotoPage(keepPage === false ? page : page, true);
+}
+
+function renderPagedSlots() {
+  surface.textContent = '';
+  const n = perScreen();
+  const pm = opt('pageMode');
+  let start = cur.page;
+  if (n === 2) {
+    // twoCover offsets the pairing by one so the cover sits alone and every spread after
+    // it aligns the way the book was printed (Cover's "two pages, cover first").
+    const off = pm === 'twoCover' ? 1 : 0;
+    start = Math.max(0, Math.floor((cur.page + off) / 2) * 2 - off);
+  }
+  for (let k = 0; k < n; k++) {
+    const i = start + k;
+    if (i >= cur.count) {
+      const blank = document.createElement('div');
+      blank.className = 'pg blank';
+      const b = cur.pages[start] ? cur.pages[start].el.getBoundingClientRect() : null;
+      if (b) { blank.style.width = b.width + 'px'; blank.style.height = b.height + 'px'; }
+      surface.appendChild(blank);
+      continue;
+    }
+    surface.appendChild(cur.pages[i].el);
+  }
+  cur.pagedStart = start;
+}
+
+/* ---- the preload window: load inside it, release outside it ---- */
+
+let sweepQueued = false;
+function onScroll() {
+  if (sweepQueued) return;
+  sweepQueued = true;
+  requestAnimationFrame(() => { sweepQueued = false; sweep(); trackPage(); });
+}
+
+function visibleRange() {
+  if (cur.mode === 'paged') {
+    const s = cur.pagedStart || 0;
+    return [s, Math.min(cur.count - 1, s + perScreen() - 1)];
+  }
+  const horiz = cur.mode === 'cont-h';
+  const start = horiz ? surface.scrollLeft : surface.scrollTop;
+  const size = horiz ? surface.clientWidth : surface.clientHeight;
+  let lo = cur.count - 1, hi = 0, found = false;
+  for (let i = 0; i < cur.count; i++) {
+    const el = cur.pages[i].el;
+    const a = horiz ? el.offsetLeft : el.offsetTop;
+    const b = a + (horiz ? el.offsetWidth : el.offsetHeight);
+    if (b < start || a > start + size) continue;
+    if (i < lo) lo = i;
+    if (i > hi) hi = i;
+    found = true;
+  }
+  if (!found) return [Math.min(cur.page, cur.count - 1), Math.min(cur.page, cur.count - 1)];
+  return [lo, hi];
+}
+
+function sweep() {
+  if (!cur.book || !cur.source || !cur.count) return;
+  const [lo, hi] = visibleRange();
+  const before = Math.max(0, +opt('preloadBefore') || 0);
+  const after = Math.max(0, +opt('preloadAfter') || 0);
+  const wantLo = Math.max(0, lo - before);
+  const wantHi = Math.min(cur.count - 1, hi + after);
+  // a slack ring outside the window avoids thrashing on small scroll jitters
+  const keepLo = Math.max(0, wantLo - 2);
+  const keepHi = Math.min(cur.count - 1, wantHi + 2);
+
+  for (let i = 0; i < cur.count; i++) {
+    const slot = cur.pages[i];
+    if (i >= keepLo && i <= keepHi) continue;
+    if (slot.state === 'idle') continue;
+    slot.liveGen++;                       // invalidates any in-flight render for this page
+    cur.source.unload(i, slot.el, slot);
+    slot.el.classList.add('pending');
+    slot.state = 'idle';
+  }
+
+  // load nearest-first so what you're looking at resolves before what you might reach
+  const order = [];
+  for (let i = wantLo; i <= wantHi; i++) order.push(i);
+  const mid = (lo + hi) / 2;
+  order.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid));
+  for (const i of order) loadPage(i);
+}
+
+const MAX_INFLIGHT = 3;
+let inflight = 0;
+const pending = [];
+
+function loadPage(i) {
+  const slot = cur.pages[i];
+  if (!slot || slot.state !== 'idle') return;
+  slot.state = 'queued';
+  pending.push(i);
+  pump();
+}
+
+function pump() {
+  while (inflight < MAX_INFLIGHT && pending.length) {
+    const i = pending.shift();
+    const slot = cur.pages[i];
+    if (!slot || slot.state !== 'queued') continue;
+    slot.state = 'loading';
+    slot.token = cur.token;
+    slot.gen = ++slot.liveGen;
+    inflight++;
+    const el = slot.el;
+    const w = el.offsetWidth || parseInt(el.style.width, 10) || 600;
+    const h = el.offsetHeight || parseInt(el.style.height, 10) || 900;
+    Promise.resolve(cur.source.render(i, el, w, h, slot))
+      .then(() => {
+        if (slot.token === cur.token && slot.gen === slot.liveGen) {
+          slot.state = 'ready';
+          el.classList.remove('pending');
+        } else if (slot.state === 'loading') {
+          slot.state = 'idle';
+        }
+      })
+      .catch(() => { if (slot.state === 'loading') slot.state = 'idle'; })
+      .finally(() => { inflight--; pump(); });
+  }
+}
+
+/* ---- navigation ---- */
+
+function step(dir) {
+  if (!cur.book) return;
+  if (cur.mode === 'paged') {
+    gotoPage(cur.page + dir * perScreen(), true);
+    return;
+  }
+  const horiz = cur.mode === 'cont-h';
+  const amount = (horiz ? surface.clientWidth : surface.clientHeight) * 0.9;
+  const sign = (horiz && cur.rtl) ? -dir : dir;
+  if (horiz) surface.scrollLeft += sign * amount;
+  else surface.scrollTop += sign * amount;
+}
+
+function gotoPage(i, hard) {
+  if (!cur.book || !cur.count) return;
+  i = Math.min(cur.count - 1, Math.max(0, i | 0));
+  if (i !== cur.page) pushHistory(cur.page);
+  cur.page = i;
+  if (cur.mode === 'paged') {
+    renderPagedSlots();
+    sweep();
+  } else {
+    const el = cur.pages[i] && cur.pages[i].el;
+    if (el) {
+      if (cur.mode === 'cont-h') surface.scrollLeft = el.offsetLeft - opt('gap');
+      else surface.scrollTop = el.offsetTop - opt('gap');
+    }
+    sweep();
+  }
+  updateReadout();
+  saveProgress(false);
+  if (hard) markTocCurrent();
+}
+
+function trackPage() {
+  if (cur.mode === 'paged') return;
+  const [lo, hi] = visibleRange();
+  const p = cur.mode === 'cont-h' ? lo : lo;
+  if (p !== cur.page) {
+    cur.page = p;
+    updateReadout();
+    saveProgress(false);
+    markTocCurrent();
+  }
+}
+
+let progTimer = null;
+function saveProgress(now) {
+  if (!cur.book) return;
+  const b = cur.book;
+  b.currentPage = cur.page;
+  b.scrollX = surface.scrollLeft;
+  b.scrollY = surface.scrollTop;
+  if (cur.count > 1) b.progress = cur.page / (cur.count - 1);
+  if (cur.page >= cur.count - 1 && b.status !== 2) b.status = 2;
+  const patch = { currentPage: b.currentPage, scrollX: b.scrollX, scrollY: b.scrollY, status: b.status, lastRead: Date.now() };
+  clearTimeout(progTimer);
+  if (now) patchBook(b.id, patch);
+  else progTimer = setTimeout(() => patchBook(b.id, patch), 700);
+}
+
+/* ---- history markers: a fading breadcrumb trail (Comics++) ---- */
+
+function pushHistory(page) {
+  if (page == null || page < 0) return;
+  const max = Math.max(0, +opt('historyMarkers') || 0);
+  if (!max) return;
+  cur.history = cur.history.filter((h) => h.page !== page);
+  cur.history.push({ page, at: Date.now() });
+  while (cur.history.length > max) cur.history.shift();
+  renderMarkers();
+}
+
+function renderMarkers() {
+  const box = $('sb-markers');
+  box.textContent = '';
+  if (!cur.count) return;
+  const pos = (p) => {
+    let f = cur.count > 1 ? p / (cur.count - 1) : 0;
+    if (cur.rtl && cur.mode === 'cont-h') f = 1 - f;
+    return (f * 100) + '%';
+  };
+  const n = cur.history.length;
+  cur.history.forEach((h, idx) => {
+    const d = document.createElement('div');
+    d.className = 'mk hist';
+    d.style.left = pos(h.page);
+    d.style.opacity = String(0.25 + 0.65 * ((idx + 1) / Math.max(1, n)));   // age -> transparency
+    d.title = 'Was on page ' + (h.page + 1);
+    box.appendChild(d);
+  });
+  for (const bm of cur.bookmarks) {
+    const d = document.createElement('div');
+    d.className = 'mk bm';
+    d.style.left = pos(bm.page);
+    d.title = bm.name || 'Bookmark, page ' + (bm.page + 1);
+    box.appendChild(d);
+  }
+}
+
+function updateReadout() {
+  $('sb-page').textContent = String(cur.page + 1);
+  $('sb-total').textContent = String(cur.count);
+  let f = cur.count > 1 ? cur.page / (cur.count - 1) : 0;
+  $('sb-progress').style.width = (f * 100) + '%';
+  $('sb-thumb').style.left = (f * 100) + '%';
+  $('tb-sub').textContent = cur.book ? (cur.page + 1) + ' / ' + cur.count : '';
+  $('btn-bookmark').classList.toggle('on', cur.bookmarks.some((b) => b.page === cur.page));
+  renderMarkers();
+}
+
+/* ---- annotations ---- */
+
+async function loadAnnots(id) {
+  cur.bookmarks = [];
+  cur.history = [];
+  try {
+    const a = await api.get('/api/annots?id=' + encodeURIComponent(id));
+    cur.bookmarks = Array.isArray(a.bookmarks) ? a.bookmarks : [];
+  } catch (_) {}
+  renderMarkers();
+}
+
+function saveAnnots() {
+  if (!cur.book) return;
+  api.post('/api/annots?id=' + encodeURIComponent(cur.book.id), {
+    bookmarks: cur.bookmarks, highlights: [], notes: [],
+  }).catch(() => {});
+}
+
+function toggleBookmark() {
+  if (!cur.book) return;
+  const at = cur.bookmarks.findIndex((b) => b.page === cur.page);
+  if (at >= 0) { cur.bookmarks.splice(at, 1); toast('Bookmark removed'); }
+  else { cur.bookmarks.push({ page: cur.page, name: 'Page ' + (cur.page + 1), at: Date.now() }); toast('Bookmarked page ' + (cur.page + 1)); }
+  cur.bookmarks.sort((a, b) => a.page - b.page);
+  saveAnnots();
+  updateReadout();
+  renderMarks();
+}
+
+/* ---- side pane ---- */
+
+function togglePane() {
+  const p = $('tocpane');
+  p.hidden = !p.hidden;
+  document.body.classList.toggle('pane-open', !p.hidden);
+  $('btn-toc').classList.toggle('on', !p.hidden);
+  if (!p.hidden) { renderToc(); renderMarks(); }
+  if (cur.book) sweep();
+}
+
+function renderToc() {
+  const box = $('pane-toc');
+  box.textContent = '';
+  if (!cur.toc.length) {
+    box.innerHTML = '<div class="pane-empty">This book has no table of contents.</div>';
+    return;
+  }
+  cur.toc.forEach((it, idx) => {
+    const b = document.createElement('button');
+    b.className = 'toc-i';
+    b.style.paddingLeft = (8 + it.depth * 12) + 'px';
+    b.textContent = it.label || 'Section ' + (idx + 1);
+    b.dataset.page = String(it.page != null ? it.page : -1);
+    b.onclick = () => {
+      if (cur.epub) { gotoEpubHref(it.href); return; }
+      if (it.page >= 0) gotoPage(it.page, true);
+    };
+    box.appendChild(b);
+  });
+  markTocCurrent();
+}
+
+function markTocCurrent() {
+  const items = [...document.querySelectorAll('#pane-toc .toc-i')];
+  if (!items.length) return;
+  let best = null;
+  for (const el of items) {
+    const p = +el.dataset.page;
+    if (p >= 0 && p <= cur.page) best = el;
+  }
+  items.forEach((el) => el.classList.toggle('cur', el === best));
+}
+
+function renderMarks() {
+  const box = $('pane-marks');
+  box.textContent = '';
+  if (!cur.bookmarks.length) {
+    box.innerHTML = '<div class="pane-empty">No bookmarks yet. Press <b>B</b> while reading to drop one — there is no limit.</div>';
+    return;
+  }
+  for (const bm of cur.bookmarks) {
+    const row = document.createElement('div');
+    row.className = 'mk-row';
+    const nm = document.createElement('span');
+    nm.textContent = bm.name || 'Page ' + (bm.page + 1);
+    const pn = document.createElement('span');
+    pn.className = 'pg-n';
+    pn.textContent = String(bm.page + 1);
+    const del = document.createElement('button');
+    del.className = 'del'; del.textContent = '×';
+    del.onclick = (e) => {
+      e.stopPropagation();
+      cur.bookmarks = cur.bookmarks.filter((x) => x !== bm);
+      saveAnnots(); updateReadout(); renderMarks();
+    };
+    row.append(nm, pn, del);
+    row.onclick = () => gotoPage(bm.page, true);
+    box.appendChild(row);
+  }
+}
+
+function renderThumbs() {
+  const box = $('pane-thumbs');
+  box.textContent = '';
+  if (!cur.source || cur.epub) {
+    box.innerHTML = '<div class="pane-empty">Page thumbnails are available for PDFs and comics.</div>';
+    return;
+  }
+  const wrap = document.createElement('div');
+  wrap.className = 'thumbs';
+  const isComic = cur.source instanceof ComicSource;
+  for (let i = 0; i < cur.count; i++) {
+    const t = document.createElement('div');
+    t.className = 'thumb' + (i === cur.page ? ' cur' : '');
+    const n = document.createElement('span');
+    n.textContent = String(i + 1);
+    t.appendChild(n);
+    if (isComic) {
+      const img = new Image();
+      img.loading = 'lazy'; img.decoding = 'async';
+      img.src = cur.source.thumbUrl(i);
+      t.insertBefore(img, n);
+    }
+    t.onclick = () => gotoPage(i, true);
+    wrap.appendChild(t);
+  }
+  box.appendChild(wrap);
+}
+
+/* ---- mode toggles ---- */
+
+const PAGE_MODES = ['one', 'two', 'twoCover', 'cont'];
+const PAGE_MODE_LABEL = { one: '1 page', two: '2 pages', twoCover: '2 + cover', cont: 'Scroll' };
+const FIT_MODES = ['width', 'height', 'page', 'actual'];
+const FIT_LABEL = { width: 'Fit W', height: 'Fit H', page: 'Fit page', actual: '1:1' };
+
+function cyclePageMode() {
+  const i = PAGE_MODES.indexOf(opt('pageMode'));
+  setOpt('pageMode', PAGE_MODES[(i + 1) % PAGE_MODES.length], true);
+  relayout(true);
+  updateChrome();
+  toast(PAGE_MODE_LABEL[opt('pageMode')]);
+}
+
+function cycleFitMode() {
+  const i = FIT_MODES.indexOf(opt('fitMode'));
+  setOpt('fitMode', FIT_MODES[(i + 1) % FIT_MODES.length], true);
+  relayout(true);
+  updateChrome();
+  toast(FIT_LABEL[opt('fitMode')]);
+}
+
+function setRtl(on) {
+  cur.rtl = on;
+  if (cur.book) {
+    cur.book.isManga = on; cur.book.isMangaSet = true;
+    patchBook(cur.book.id, { isManga: on });
+  }
+  surface.dataset.rtl = on ? '1' : '0';
+  updateChrome();
+  updateReadout();
+  toast(on ? 'Right-to-left (manga)' : 'Left-to-right');
+}
+
+function updateChrome() {
+  const reading = !!cur.book;
+  for (const id of ['btn-back', 'btn-pagemode', 'btn-fitmode', 'btn-manga', 'btn-bookmark', 'btn-toc']) {
+    $(id).hidden = !reading;
+  }
+  $('btn-axis').hidden = !reading || opt('pageMode') !== 'cont';
+  if (!reading) return;
+  $('btn-pagemode').textContent = PAGE_MODE_LABEL[opt('pageMode')];
+  $('btn-fitmode').textContent = FIT_LABEL[opt('fitMode')];
+  $('btn-axis').textContent = opt('contAxis') === 'h' ? '↔' : '↕';
+  $('btn-manga').classList.toggle('on', cur.rtl);
+}
+
+/* ============================ epub ============================ */
+
+async function openEpub(book) {
+  const meta = await api.get('/api/epub?id=' + encodeURIComponent(book.id));
+  if (meta.error) throw new Error(meta.error);
+  cur.epub = meta;
+  cur.source = null;
+  cur.count = Math.max(1, meta.spine.length);
+  cur.toc = (meta.toc || []).map((t) => ({ label: t.label, href: t.href, depth: t.depth, page: hrefToSpine(meta, t.href) }));
+  cur.mode = 'cont-v';
+  surface.dataset.mode = 'cont-v';
+  surface.dataset.rtl = '0';
+  surface.textContent = '';
+  cur.pages = [];
+  applyEpubVars();
+  for (let i = 0; i < cur.count; i++) {
+    const el = document.createElement('div');
+    el.className = 'pg blank';
+    el.dataset.i = String(i);
+    el.style.width = 'min(100%, ' + opt('epubWidth') + 'em)';
+    el.style.height = 'auto';
+    cur.pages.push({ el, state: 'idle', token: cur.token, gen: 0, liveGen: 0 });
+    surface.appendChild(el);
+  }
+  cur.source = {
+    count: cur.count,
+    natural: async () => ({ w: 800, h: 1000 }),
+    render: (i, el, w, h, slot) => renderEpubChapter(i, el, slot),
+    unload: (i, el) => { el.textContent = ''; },
+    outline: async () => cur.toc,
+    destroy: () => {},
+  };
+  sweep();
+}
+
+function applyEpubVars() {
+  document.body.style.setProperty('--epub-fs', opt('epubFontSize') + 'px');
+  document.body.style.setProperty('--epub-lh', String(opt('epubLineHeight')));
+  document.body.style.setProperty('--epub-width', opt('epubWidth') + 'em');
+}
+
+function hrefToSpine(meta, href) {
+  if (!href) return -1;
+  const i = meta.spine.findIndex((s) => s.href === href);
+  return i;
+}
+
+function gotoEpubHref(href) {
+  const i = hrefToSpine(cur.epub, href);
+  if (i >= 0) gotoPage(i, true);
+}
+
+async function renderEpubChapter(i, el, slot) {
+  const ch = cur.epub.spine[i];
+  if (!ch) return;
+  const url = '/api/epubres?id=' + encodeURIComponent(cur.book.id) + '&href=' + encodeURIComponent(ch.href);
+  const res = await fetch(url);
+  if (!res.ok) return;
+  const text = await res.text();
+  if (slot.token !== cur.token || slot.gen !== slot.liveGen) return;
+
+  const doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
+  const body = doc.body || doc.documentElement;
+  const host2 = document.createElement('div');
+  host2.className = 'epub-doc';
+  host2.innerHTML = body ? body.innerHTML : '';
+  rewriteEpubUrls(host2, ch.href);
+  el.textContent = '';
+  el.classList.remove('pending');
+  el.appendChild(host2);
+  scheduleMeasure();
+}
+
+// Resources inside an EPUB are relative to the chapter file; point them at the host API.
+function rewriteEpubUrls(root, chapterHref) {
+  const baseDir = chapterHref.includes('/') ? chapterHref.slice(0, chapterHref.lastIndexOf('/')) : '';
+  const resolve = (h) => {
+    if (!h || /^(https?:|data:|mailto:|#)/i.test(h)) return null;
+    const parts = baseDir ? baseDir.split('/') : [];
+    for (const seg of h.split('#')[0].split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') { parts.pop(); continue; }
+      parts.push(seg);
+    }
+    return parts.join('/');
+  };
+  const idFor = encodeURIComponent(cur.book.id);
+  root.querySelectorAll('img[src], image').forEach((n) => {
+    const attr = n.hasAttribute('src') ? 'src' : 'xlink:href';
+    const v = n.getAttribute(attr) || n.getAttribute('href');
+    const z = resolve(v);
+    if (z) n.setAttribute('src', '/api/epubres?id=' + idFor + '&href=' + encodeURIComponent(z));
+  });
+  root.querySelectorAll('a[href]').forEach((a) => {
+    const v = a.getAttribute('href');
+    if (/^https?:/i.test(v)) { a.target = '_blank'; a.rel = 'noopener noreferrer'; return; }
+    const z = resolve(v);
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (z) gotoEpubHref(z);
+    });
+  });
+  root.querySelectorAll('link, script, style').forEach((n) => n.remove());
+}
+
+/* ============================ keyboard ============================ */
+// Defaults follow Cover's map, which is the most complete of the three readers.
+
+function wireKeys() {
+  window.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (!$('modal').hidden) { if (e.key === 'Escape') closeModal(); return; }
+
+    if (document.body.dataset.view === 'library') {
+      if (e.key === '/' || (e.key === 'f' && e.ctrlKey)) { e.preventDefault(); $('search').focus(); }
+      return;
+    }
+
+    const k = e.key;
+    const ctrl = e.ctrlKey || e.metaKey;
+    let handled = true;
+    switch (true) {
+      case k === 'Backspace' || k === 'Escape': closeBook(); break;
+      case k === 'PageDown' || k === ' ': step(1); break;
+      case k === 'PageUp': step(-1); break;
+      case k === 'ArrowRight': step(cur.rtl ? -1 : 1); break;
+      case k === 'ArrowLeft': step(cur.rtl ? 1 : -1); break;
+      case k === 'ArrowDown': if (cur.mode === 'paged') step(1); else handled = false; break;
+      case k === 'ArrowUp': if (cur.mode === 'paged') step(-1); else handled = false; break;
+      case k === 'Home': gotoPage(0, true); break;
+      case k === 'End': gotoPage(cur.count - 1, true); break;
+      case k === 's' || k === 'S': step(1); break;
+      case k === 'z' || k === 'Z': step(-1); break;
+      case (k === 'PageDown' && ctrl): nextBook(1); break;
+      case (k === 'PageUp' && ctrl): nextBook(-1); break;
+      case k === 'm' || k === 'M': setRtl(!cur.rtl); break;
+      case k === 'p' || k === 'P': cyclePageMode(); break;
+      case k === 'f' && !ctrl: cycleFitMode(); break;
+      case k === 'f' && ctrl: host.send({ cmd: 'fullscreen' }); break;
+      case k === 'b' || k === 'B': toggleBookmark(); break;
+      case k === 't' || k === 'T': togglePane(); break;
+      case k === 'n' || k === 'N': cycleBrightness(); break;
+      case k === '+' || k === '=': setOpt('zoom', Math.min(4, (opt('zoom') || 1) * 1.15), true); relayout(true); break;
+      case k === '-' || k === '_': setOpt('zoom', Math.max(0.25, (opt('zoom') || 1) / 1.15), true); relayout(true); break;
+      case k === '0': setOpt('zoom', 1, true); relayout(true); break;
+      default: handled = false;
+    }
+    if (handled) e.preventDefault();
+  });
+}
+
+function cycleBrightness() {
+  const steps = [0, 0.2, 0.4, 0.6];
+  const i = steps.indexOf(+opt('brightness'));
+  const v = steps[(i + 1) % steps.length];
+  setOpt('brightness', v, true);
+  $('dim').style.opacity = String(v);
+  toast(v === 0 ? 'Brightness: full' : 'Dimmed ' + Math.round(v * 100) + '%');
+}
+
+// Roll from one volume of a series into the next without going back to the library.
+async function nextBook(dir) {
+  if (!cur.book) return;
+  try {
+    const r = await api.get('/api/series?id=' + encodeURIComponent(cur.book.id));
+    const at = r.current;
+    const to = r.books[at + dir];
+    if (!to) { toast(dir > 0 ? 'Last book in this series' : 'First book in this series'); return; }
+    openBook(to.id);
+    toast(to.title);
+  } catch (_) {}
+}
+
+/* ============================ settings modal ============================ */
+
+function openModal(title, build) {
+  $('modal-title').textContent = title;
+  const body = $('modal-body');
+  body.textContent = '';
+  build(body);
+  $('modal').hidden = false;
+}
+function closeModal() { $('modal').hidden = true; }
+$('modal-close').onclick = closeModal;
+$('modal').addEventListener('mousedown', (e) => { if (e.target.id === 'modal') closeModal(); });
+
+function rowSelect(body, label, hint, value, options, onChange) {
+  const row = document.createElement('div');
+  row.className = 'row';
+  const l = document.createElement('label');
+  l.textContent = label;
+  if (hint) { const h = document.createElement('span'); h.className = 'hint'; h.textContent = hint; l.appendChild(h); }
+  const sel = document.createElement('select');
+  for (const [v, n] of options) {
+    const o = document.createElement('option'); o.value = v; o.textContent = n; sel.appendChild(o);
+  }
+  sel.value = String(value);
+  sel.onchange = () => onChange(sel.value);
+  row.append(l, sel);
+  body.appendChild(row);
+}
+
+function rowRange(body, label, hint, value, min, max, stepv, onChange) {
+  const row = document.createElement('div');
+  row.className = 'row';
+  const l = document.createElement('label');
+  l.textContent = label;
+  if (hint) { const h = document.createElement('span'); h.className = 'hint'; h.textContent = hint; l.appendChild(h); }
+  const inp = document.createElement('input');
+  inp.type = 'range'; inp.min = min; inp.max = max; inp.step = stepv; inp.value = value;
+  const out = document.createElement('span');
+  out.style.cssText = 'min-width:2.5em;text-align:right;color:var(--fg-faint);font-size:11px';
+  out.textContent = String(value);
+  inp.oninput = () => { out.textContent = inp.value; onChange(+inp.value); };
+  row.append(l, inp, out);
+  body.appendChild(row);
+}
+
+function rowCheck(body, label, hint, value, onChange) {
+  const row = document.createElement('div');
+  row.className = 'row';
+  const l = document.createElement('label');
+  l.textContent = label;
+  if (hint) { const h = document.createElement('span'); h.className = 'hint'; h.textContent = hint; l.appendChild(h); }
+  const cb = document.createElement('input');
+  cb.type = 'checkbox'; cb.checked = !!value;
+  cb.onchange = () => onChange(cb.checked);
+  row.append(l, cb);
+  body.appendChild(row);
+}
+
+function openSettings() {
+  openModal('Settings', (body) => {
+    body.appendChild(sec('Appearance'));
+    rowSelect(body, 'Theme', null, S.theme, [
+      ['dark', 'Dark'], ['dim', 'Dim'], ['black', 'Black (OLED)'], ['light', 'Light'], ['sepia', 'Sepia'],
+    ], (v) => { S.theme = v; saveSettings(); applyTheme(); });
+
+    const pbRow = document.createElement('div');
+    pbRow.className = 'row';
+    pbRow.innerHTML = '<label>Page background<span class="hint">The surface behind each page.</span></label>';
+    const sw = document.createElement('div');
+    sw.className = 'swatches';
+    for (const c of ['', '#000000', '#111114', '#2b2b30', '#6e6e76', '#cecece', '#efe6d4', '#ffffff']) {
+      const b = document.createElement('button');
+      b.className = 'sw' + (S.pageBg === c ? ' on' : '');
+      b.style.background = c || 'linear-gradient(135deg,var(--bg-3),var(--line))';
+      b.title = c || 'Follow theme';
+      b.onclick = () => {
+        S.pageBg = c; saveSettings(); applyTheme();
+        sw.querySelectorAll('.sw').forEach((x) => x.classList.toggle('on', x === b));
+      };
+      sw.appendChild(b);
+    }
+    pbRow.appendChild(sw);
+    body.appendChild(pbRow);
+
+    rowRange(body, 'Page gap', 'Space between pages.', S.gap, 0, 40, 2, (v) => { S.gap = v; saveSettings(); applyTheme(); if (cur.book) relayout(true); });
+
+    body.appendChild(sec('Reading'));
+    rowSelect(body, 'Page mode', null, S.pageMode, [
+      ['one', 'One page'], ['two', 'Two pages'], ['twoCover', 'Two pages, cover first'], ['cont', 'Continuous scroll'],
+    ], (v) => { S.pageMode = v; saveSettings(); if (cur.book) { relayout(true); updateChrome(); } });
+    rowSelect(body, 'Scroll direction', 'Continuous mode only. Horizontal gives the side-to-side feel.', S.contAxis, [
+      ['v', 'Vertical'], ['h', 'Horizontal'],
+    ], (v) => { S.contAxis = v; saveSettings(); if (cur.book) { relayout(true); updateChrome(); } });
+    rowSelect(body, 'Fit', null, S.fitMode, [
+      ['width', 'Fit width'], ['height', 'Fit height'], ['page', 'Fit whole page'], ['actual', 'Actual size'],
+    ], (v) => { S.fitMode = v; saveSettings(); if (cur.book) relayout(true); });
+    rowCheck(body, 'Manga mode by default', 'New books open right-to-left. Books you have set by hand keep their own choice.',
+      S.mangaDefault, (v) => { S.mangaDefault = v; saveSettings(); });
+    rowSelect(body, 'Page number', null, S.showPageNumber, [
+      ['on', 'Always show'], ['fade', 'Fade out'], ['off', 'Hidden'],
+    ], (v) => { S.showPageNumber = v; saveSettings(); if (cur.book) relayout(true); });
+    rowCheck(body, 'Keep screen awake while reading', null, S.keepAwake, (v) => { S.keepAwake = v; saveSettings(); host.keepAwake(v && !!cur.book); });
+
+    body.appendChild(sec('Performance'));
+    rowSelect(body, 'Render quality', 'Crisper pages cost more memory and time.', S.quality, [
+      ['crisp', 'Crisp — original size'], ['balanced', 'Balanced'], ['light', 'Light — uses least'],
+    ], (v) => { S.quality = v; saveSettings(); if (cur.book) relayout(true); });
+    rowRange(body, 'Preload before', 'Pages kept ready behind you.', S.preloadBefore, 0, 12, 1, (v) => { S.preloadBefore = v; saveSettings(); sweep(); });
+    rowRange(body, 'Preload after', 'Pages kept ready ahead of you. Higher is smoother but heavier.', S.preloadAfter, 0, 24, 1, (v) => { S.preloadAfter = v; saveSettings(); sweep(); });
+    rowRange(body, 'History markers', 'Gold breadcrumbs on the scrollbar showing where you have been.', S.historyMarkers, 0, 40, 1, (v) => { S.historyMarkers = v; saveSettings(); renderMarkers(); });
+
+    body.appendChild(sec('EPUB'));
+    rowRange(body, 'Font size', null, S.epubFontSize, 12, 28, 1, (v) => { S.epubFontSize = v; saveSettings(); applyEpubVars(); });
+    rowRange(body, 'Line height', null, S.epubLineHeight, 1.2, 2.2, 0.05, (v) => { S.epubLineHeight = v; saveSettings(); applyEpubVars(); });
+    rowRange(body, 'Reading width', 'Measured in characters.', S.epubWidth, 28, 80, 2, (v) => { S.epubWidth = v; saveSettings(); applyEpubVars(); });
+
+    body.appendChild(sec('Keyboard'));
+    const km = document.createElement('div');
+    km.className = 'keymap';
+    const keys = [
+      ['Next / previous page', 'PageDn / PageUp'], ['Read forward / back', 'S / Z'],
+      ['First / last page', 'Home / End'], ['Next / previous book', 'Ctrl+PageDn / Ctrl+PageUp'],
+      ['Toggle manga (RTL)', 'M'], ['Cycle page mode', 'P'], ['Cycle fit mode', 'F'],
+      ['Bookmark this page', 'B'], ['Contents pane', 'T'], ['Dim / brightness', 'N'],
+      ['Zoom in / out / reset', '+ / − / 0'], ['Fullscreen', 'Ctrl+F'], ['Back to library', 'Backspace'],
+    ];
+    for (const [a, b] of keys) {
+      const l = document.createElement('div'); l.textContent = a;
+      const r = document.createElement('div');
+      const kb = document.createElement('kbd'); kb.textContent = b;
+      r.appendChild(kb);
+      km.append(l, r);
+    }
+    body.appendChild(km);
+
+    if (!lib.rarAvailable) {
+      body.appendChild(sec('Note'));
+      const n = document.createElement('div');
+      n.className = 'row';
+      n.innerHTML = '<label style="color:var(--fg-dim)">.cbr support needs WinRAR or 7-Zip' +
+        '<span class="hint">CBZ, PDF and EPUB work without either.</span></label>';
+      body.appendChild(n);
+    }
+  });
+}
