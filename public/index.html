@@ -106,7 +106,9 @@
   </section>
 
   <!-- ============================= READER ============================= -->
-  <section id="reader" hidden>
+  <!-- visibility is driven by body[data-view]; no `hidden` attribute here, or the
+       global [hidden] rule would pin it shut -->
+  <section id="reader">
     <div id="stage" tabindex="0">
       <div id="surface"></div>
       <div id="dim"></div>

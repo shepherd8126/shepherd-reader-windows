@@ -794,11 +794,21 @@ function wireReader() {
     };
   });
 
-  $('tapzones').addEventListener('click', (e) => {
-    const z = e.target.closest('.tz');
-    if (!z) return;
-    if (z.dataset.tap === 'prev') step(-1);
-    else if (z.dataset.tap === 'next') step(1);
+  // Tap-to-turn, delegated from the stage so the overlay never has to intercept pointer
+  // events. A click that ends a text selection, or lands on a link, is not a page turn.
+  let downAt = null;
+  stage.addEventListener('mousedown', (e) => { downAt = { x: e.clientX, y: e.clientY }; });
+  stage.addEventListener('click', (e) => {
+    const from = downAt; downAt = null;
+    if (e.button !== 0) return;
+    if (e.target.closest('a, button, input, .textlayer')) return;
+    if (from && (Math.abs(e.clientX - from.x) > 6 || Math.abs(e.clientY - from.y) > 6)) return;  // a drag
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    const r = stage.getBoundingClientRect();
+    const f = (e.clientX - r.left) / Math.max(1, r.width);
+    if (f < 0.3) step(cur.rtl ? 1 : -1);
+    else if (f > 0.7) step(cur.rtl ? -1 : 1);
   });
 
   surface.addEventListener('scroll', onScroll, { passive: true });
@@ -1031,16 +1041,23 @@ function onScroll() {
   requestAnimationFrame(() => { sweepQueued = false; sweep(); trackPage(); });
 }
 
+// cur.count and cur.pages are both replaced when a book opens, but not in the same tick, and a
+// scroll rAF queued by the previous book can fire in between. Always walk the array, never the
+// declared count.
+function liveCount() { return Math.min(cur.count, cur.pages.length); }
+
 function visibleRange() {
+  const n = liveCount();
+  if (!n) return [0, 0];
   if (cur.mode === 'paged') {
-    const s = cur.pagedStart || 0;
-    return [s, Math.min(cur.count - 1, s + perScreen() - 1)];
+    const s = Math.min(cur.pagedStart || 0, n - 1);
+    return [s, Math.min(n - 1, s + perScreen() - 1)];
   }
   const horiz = cur.mode === 'cont-h';
   const start = horiz ? surface.scrollLeft : surface.scrollTop;
   const size = horiz ? surface.clientWidth : surface.clientHeight;
-  let lo = cur.count - 1, hi = 0, found = false;
-  for (let i = 0; i < cur.count; i++) {
+  let lo = n - 1, hi = 0, found = false;
+  for (let i = 0; i < n; i++) {
     const el = cur.pages[i].el;
     const a = horiz ? el.offsetLeft : el.offsetTop;
     const b = a + (horiz ? el.offsetWidth : el.offsetHeight);
@@ -1054,18 +1071,20 @@ function visibleRange() {
 }
 
 function sweep() {
-  if (!cur.book || !cur.source || !cur.count) return;
+  const n = liveCount();
+  if (!cur.book || !cur.source || !n) return;
   const [lo, hi] = visibleRange();
   const before = Math.max(0, +opt('preloadBefore') || 0);
   const after = Math.max(0, +opt('preloadAfter') || 0);
   const wantLo = Math.max(0, lo - before);
-  const wantHi = Math.min(cur.count - 1, hi + after);
+  const wantHi = Math.min(n - 1, hi + after);
   // a slack ring outside the window avoids thrashing on small scroll jitters
   const keepLo = Math.max(0, wantLo - 2);
-  const keepHi = Math.min(cur.count - 1, wantHi + 2);
+  const keepHi = Math.min(n - 1, wantHi + 2);
 
-  for (let i = 0; i < cur.count; i++) {
+  for (let i = 0; i < n; i++) {
     const slot = cur.pages[i];
+    if (!slot) continue;
     if (i >= keepLo && i <= keepHi) continue;
     if (slot.state === 'idle') continue;
     slot.liveGen++;                       // invalidates any in-flight render for this page
@@ -1133,6 +1152,28 @@ function step(dir) {
   const sign = (horiz && cur.rtl) ? -dir : dir;
   if (horiz) surface.scrollLeft += sign * amount;
   else surface.scrollTop += sign * amount;
+}
+
+// In paged mode at fit-width a page is taller than the viewport, so PageDn/Space should walk
+// down the current page and only turn when they reach the bottom — turning immediately would
+// skip most of the page. Landing on a new spread starts it from the edge you arrived at.
+function scrollOrStep(dir) {
+  if (cur.mode === 'paged') {
+    const max = surface.scrollHeight - surface.clientHeight;
+    if (max > 2) {
+      const atEdge = dir > 0 ? surface.scrollTop >= max - 2 : surface.scrollTop <= 2;
+      if (!atEdge) { surface.scrollTop += dir * surface.clientHeight * 0.88; return; }
+      const from = cur.page;
+      gotoPage(cur.page + dir * perScreen(), true);
+      if (cur.page !== from) {
+        requestAnimationFrame(() => {
+          surface.scrollTop = dir > 0 ? 0 : Math.max(0, surface.scrollHeight - surface.clientHeight);
+        });
+      }
+      return;
+    }
+  }
+  step(dir);
 }
 
 function gotoPage(i, hard) {
@@ -1535,12 +1576,12 @@ function wireKeys() {
     let handled = true;
     switch (true) {
       case k === 'Backspace' || k === 'Escape': closeBook(); break;
-      case k === 'PageDown' || k === ' ': step(1); break;
-      case k === 'PageUp': step(-1); break;
+      case k === 'PageDown' || k === ' ': scrollOrStep(1); break;
+      case k === 'PageUp': scrollOrStep(-1); break;
       case k === 'ArrowRight': step(cur.rtl ? -1 : 1); break;
       case k === 'ArrowLeft': step(cur.rtl ? 1 : -1); break;
-      case k === 'ArrowDown': if (cur.mode === 'paged') step(1); else handled = false; break;
-      case k === 'ArrowUp': if (cur.mode === 'paged') step(-1); else handled = false; break;
+      case k === 'ArrowDown': if (cur.mode === 'paged') scrollOrStep(1); else handled = false; break;
+      case k === 'ArrowUp': if (cur.mode === 'paged') scrollOrStep(-1); else handled = false; break;
       case k === 'Home': gotoPage(0, true); break;
       case k === 'End': gotoPage(cur.count - 1, true); break;
       case k === 's' || k === 'S': step(1); break;

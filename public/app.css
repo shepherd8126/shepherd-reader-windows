@@ -5,6 +5,11 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
 
+/* The UA rule is [hidden] { display: none }, which ANY id or class selector that sets
+   `display` silently outranks. That made el.hidden = true a no-op on #loading, leaving an
+   opaque spinner parked over a fully-rendered page. Keep this ahead of every layout rule. */
+[hidden] { display: none !important; }
+
 body {
   --bg: #18181b;
   --bg-2: #1f1f23;
@@ -198,11 +203,15 @@ body.pane-open #stage { right: 288px; }
 }
 #surface[data-mode="cont-h"]::-webkit-scrollbar { height: 0; }
 #surface[data-rtl="1"][data-mode="cont-h"] { flex-direction: row-reverse; }
-/* paged: exactly one screenful, no scrolling */
+/* paged: one spread at a time. It still has to scroll — at fit-width a portrait page is
+   taller than the viewport, and `overflow: hidden` made the top and bottom of every page
+   permanently unreachable. Vertical auto margins centre the spread when it does fit,
+   without the flex-centring clip that `align-items: center` causes when it doesn't. */
 #surface[data-mode="paged"] {
-  display: flex; align-items: center; justify-content: center;
-  gap: 2px; overflow: hidden; padding: var(--gap, 8px);
+  display: flex; align-items: flex-start; justify-content: center;
+  gap: 2px; overflow: auto; padding: var(--gap, 8px);
 }
+#surface[data-mode="paged"] .pg { margin-top: auto; margin-bottom: auto; }
 #surface[data-rtl="1"][data-mode="paged"] { flex-direction: row-reverse; }
 
 .pg { position: relative; flex: none; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.4); }
@@ -245,10 +254,12 @@ body.pane-open #stage { right: 288px; }
 }
 
 #dim { position: absolute; inset: 0; pointer-events: none; background: #000; opacity: 0; transition: opacity .12s; }
-#tapzones { position: absolute; inset: 0; display: flex; }
+/* pointer-events: none is load-bearing. This overlay sits above #surface, so without it the
+   tap zones swallow every wheel, touchpad and drag event and nothing scrolls at all. Tap
+   handling is delegated from #stage instead, using the pointer's x position. */
+#tapzones { position: absolute; inset: 0; display: flex; pointer-events: none; }
 #tapzones .tz { flex: 1; }
 #tapzones .tz-mid { flex: 1.3; }
-body.controls-locked #tapzones { display: none; }
 
 #loading { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; color: var(--fg-dim); background: var(--page-bg); }
 .spin { width: 26px; height: 26px; border: 2.5px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: sp .8s linear infinite; }
