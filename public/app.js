@@ -20,12 +20,22 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = '/lib/pdf.worker.min.js';
 
 const host = {
   send(msg) { try { window.chrome.webview.postMessage(msg); } catch (_) {} },
+  log(level, text) { this.send({ cmd: 'log', level, text: String(text).slice(0, 900) }); },
   win(action, edge) { this.send({ cmd: 'win', action, edge }); },
   pickFolder() { this.send({ cmd: 'pickFolder' }); },
   pickFile() { this.send({ cmd: 'pickFile' }); },
   keepAwake(on) { this.send({ cmd: 'keepAwake', on: !!on }); },
   theme(bg, fg) { this.send({ cmd: 'theme', bg, fg }); },
 };
+
+// Anything that escapes to the top level lands in %APPDATA%\Shepherd Reader\Logs\reader.log
+window.addEventListener('error', (e) => {
+  host.log('error', (e.message || 'script error') + ' @ ' + (e.filename || '?') + ':' + (e.lineno || 0));
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e.reason;
+  host.log('error', 'unhandled rejection: ' + ((r && (r.stack || r.message)) || r));
+});
 
 document.getElementById('w-min').onclick = () => host.win('min');
 document.getElementById('w-max').onclick = () => host.win('max');
@@ -160,6 +170,14 @@ const $ = (id) => document.getElementById(id);
 const surface = $('surface');
 const stage = $('stage');
 
+function withTimeout(ms, what, promise) {
+  let t;
+  return Promise.race([
+    promise.then((v) => { clearTimeout(t); return v; }, (e) => { clearTimeout(t); throw e; }),
+    new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timed out ' + what + ' after ' + Math.round(ms / 1000) + 's')), ms); }),
+  ]);
+}
+
 function toast(msg, ms) {
   const t = $('toast');
   t.textContent = msg;
@@ -171,17 +189,21 @@ function toast(msg, ms) {
 /* ============================ boot ============================ */
 
 (async function boot() {
-  try { S = Object.assign({}, DEFAULTS, await api.get('/api/settings')); } catch (_) {}
+  host.log('info', 'boot: ua=' + navigator.userAgent.replace(/^.*Chrome\/([\d.]+).*$/, 'Chrome/$1'));
+  try { S = Object.assign({}, DEFAULTS, await api.get('/api/settings')); } catch (e) { host.log('warn', 'settings load failed: ' + e); }
   applyTheme();
   $('group-by').value = S.groupBy;
   $('sort-by').value = S.sortBy;
   $('tile-size').value = S.tileSize;
   $('sort-dir').textContent = S.sortDesc ? '↓' : '↑';
-  await reloadLibrary();
-  if (lib.initialId) openBook(lib.initialId);
+  try {
+    await reloadLibrary();
+    host.log('info', 'library ready: ' + lib.books.length + ' books, ' + lib.roots.length + ' roots');
+  } catch (e) { host.log('error', 'library load failed: ' + e); }
   wireLibrary();
   wireReader();
   wireKeys();
+  if (lib.initialId) openBook(lib.initialId);
 })();
 
 async function reloadLibrary() {
@@ -571,12 +593,23 @@ class PdfSource {
   constructor(doc) { this.doc = doc; this.count = doc.numPages; this.sizes = new Map(); }
 
   static async open(book) {
-    const doc = await pdfjsLib.getDocument({
+    // The file is on this machine, served over loopback, so ONE streamed GET beats hundreds of
+    // small range round-trips. Range must stay off here: the server closes the socket after each
+    // response (Connection: close), so a lazy range reader (disableAutoFetch) waits forever for
+    // a stream that already ended — that is an infinite "Opening…" spinner. The server still
+    // honours Range for correctness; nothing else depends on it.
+    const task = pdfjsLib.getDocument({
       url: '/api/pdf?id=' + encodeURIComponent(book.id),
-      rangeChunkSize: 262144,
-      disableAutoFetch: true,
+      disableRange: true,
       disableStream: false,
-    }).promise;
+      disableAutoFetch: false,
+    });
+    // A password-protected PDF otherwise hangs on the same spinner, waiting for an answer
+    // nobody is asked for.
+    task.onPassword = () => {
+      try { task.destroy(); } catch (_) {}
+    };
+    const doc = await task.promise;
     return new PdfSource(doc);
   }
 
@@ -818,29 +851,42 @@ async function openBook(id) {
   api.post('/api/book/opened?id=' + encodeURIComponent(id)).catch(() => {});
   loadAnnots(id);
 
+  const t0 = performance.now();
   try {
-    if (b.type === 'pdf') {
-      cur.source = await PdfSource.open(b);
-      cur.epub = null;
-      cur.count = cur.source.count;
-      await buildPages();
-      cur.toc = await cur.source.outline();
-    } else if (b.type === 'epub') {
-      await openEpub(b);
-    } else {
-      cur.source = await ComicSource.open(b);
-      cur.epub = null;
-      cur.count = cur.source.count;
-      await buildPages();
-      cur.toc = [];
-    }
+    // Never spin forever. If a format backend wedges, say so instead of showing a spinner
+    // with no end — that is indistinguishable from a crash to whoever is holding the laptop.
+    await withTimeout(45000, 'opening this book', (async () => {
+      if (b.type === 'pdf') {
+        cur.source = await PdfSource.open(b);
+        cur.epub = null;
+        cur.count = cur.source.count;
+        host.log('info', 'pdf open ok: ' + cur.count + ' pages in ' + Math.round(performance.now() - t0) + 'ms');
+        await buildPages();
+        cur.toc = await cur.source.outline();
+      } else if (b.type === 'epub') {
+        await openEpub(b);
+        host.log('info', 'epub open ok: ' + cur.count + ' sections');
+      } else {
+        cur.source = await ComicSource.open(b);
+        cur.epub = null;
+        cur.count = cur.source.count;
+        host.log('info', 'comic open ok: ' + cur.count + ' pages');
+        await buildPages();
+        cur.toc = [];
+      }
+    })());
   } catch (e) {
+    const msg = (e && e.message) ? e.message : 'unknown error';
+    host.log('error', 'open failed [' + b.type + '] ' + b.name + ': ' + msg);
     $('loading').hidden = true;
     const err = $('reader-error');
     err.hidden = false;
-    err.textContent = 'Could not open this book: ' + (e && e.message ? e.message : 'unknown error');
     if (b.type === 'cbr' && !lib.rarAvailable) {
-      err.textContent = 'Opening .cbr needs WinRAR or 7-Zip installed. Everything else works without it.';
+      err.textContent = 'Opening .cbr needs WinRAR or 7-Zip installed. PDF, EPUB and .cbz work without it.';
+    } else if (/password/i.test(msg)) {
+      err.textContent = 'This PDF is password protected, and Shepherd Reader cannot unlock it yet.';
+    } else {
+      err.textContent = 'Could not open this book: ' + msg;
     }
     updateChrome();
     return;

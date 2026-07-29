@@ -365,7 +365,11 @@ namespace ShepherdReader
             try
             {
                 string udf = Path.Combine(Program.AppDir, "webview2profile");
-                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, udf, null);
+                CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions();
+                // Set SHEPHERD_READER_DEBUG=1 to attach Edge DevTools to the running UI.
+                if (Environment.GetEnvironmentVariable("SHEPHERD_READER_DEBUG") == "1")
+                    opts.AdditionalBrowserArguments = "--remote-debugging-port=9333";
+                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, udf, opts);
                 await web.EnsureCoreWebView2Async(env);
                 CoreWebView2 c = web.CoreWebView2;
                 c.Settings.IsStatusBarEnabled = false;
@@ -401,6 +405,14 @@ namespace ShepherdReader
             {
                 Match cmd = Regex.Match(json, "\"cmd\"\\s*:\\s*\"(\\w+)\"");
                 string c = cmd.Groups[1].Value;
+                if (c == "log")
+                {
+                    Match lv = Regex.Match(json, "\"level\"\\s*:\\s*\"(\\w+)\"");
+                    Match tx = Regex.Match(json, "\"text\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+                    string txt = tx.Success ? tx.Groups[1].Value.Replace("\\\"", "\"").Replace("\\n", " ").Replace("\\\\", "\\") : "";
+                    Log(lv.Success ? lv.Groups[1].Value : "info", txt);
+                    return;
+                }
                 if (c == "focus") { BeginInvoke((Action)BringToFrontHard); return; }
                 if (c == "pickFolder") { BeginInvoke((Action)PickFolder); return; }
                 if (c == "pickFile") { BeginInvoke((Action)PickFile); return; }
@@ -452,6 +464,32 @@ namespace ShepherdReader
                         int fr = int.Parse(fg.Groups[1].Value), fgc = int.Parse(fg.Groups[2].Value), fb = int.Parse(fg.Groups[3].Value);
                         BeginInvoke((Action)(() => { BackColor = Color.FromArgb(br, bgc, bb); ApplyTitleBar(br, bgc, bb, fr, fgc, fb); }));
                     }
+                }
+            }
+            catch { }
+        }
+
+        // Rolling UI/host log. Aquile keeps 16 rotating logs and it is the only reason its
+        // behaviour was diagnosable from the outside; a reader with none is a reader you cannot
+        // debug on someone else's machine.
+        static readonly object logGate = new object();
+        internal static void Log(string level, string text)
+        {
+            try
+            {
+                string dir = Path.Combine(Program.DataDir, "Logs");
+                Directory.CreateDirectory(dir);
+                string f = Path.Combine(dir, "reader.log");
+                lock (logGate)
+                {
+                    FileInfo fi = new FileInfo(f);
+                    if (fi.Exists && fi.Length > 1024 * 1024)
+                    {
+                        string old = Path.Combine(dir, "reader.1.log");
+                        try { if (File.Exists(old)) File.Delete(old); File.Move(f, old); } catch { }
+                    }
+                    File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "\t" +
+                        (level ?? "info") + "\t" + (text ?? "") + Environment.NewLine);
                 }
             }
             catch { }
