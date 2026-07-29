@@ -766,8 +766,13 @@ class ComicSource {
         if (nw && nh) {
           this.sizes.set(i, { w: nw, h: nh });
           if (!this.gotAspect) { this.aspect = nh / nw; this.gotAspect = true; }
-          const want = Math.round(w * (nh / nw));
-          if (Math.abs(want - h) > 2) { el.style.height = want + 'px'; scheduleMeasure(); }
+          // correct the base height so CSS keeps deriving the right box at any zoom
+          const base = fitBase({ w: nw, h: nh });
+          if (Math.abs(base.h - Math.round(h / (liveZoom || 1))) > 2) {
+            setPageBase(el, base);
+            invalidateOffsets();
+            scheduleMeasure();
+          }
         }
         el.querySelector('img')?.remove();
         el.insertBefore(img, el.firstChild);
@@ -1023,14 +1028,16 @@ async function buildPages() {
 
   const first = await cur.source.natural(0);
   cur.lastNatural = first;      // fallback size for pages whose real dimensions aren't known yet
-  const box = fitBox(first);
+  const box = fitBase(first);
+  liveZoom = opt('zoom') || 1;
+  surface.style.setProperty('--z', String(liveZoom));
+  invalidateOffsets();
 
   for (let i = 0; i < cur.count; i++) {
     const el = document.createElement('div');
     el.className = 'pg pending';
     el.dataset.i = String(i);
-    el.style.width = box.w + 'px';
-    el.style.height = box.h + 'px';
+    setPageBase(el, box);
     if (opt('showPageNumber') !== 'off') {
       const n = document.createElement('span');
       n.className = 'pnum';
@@ -1044,24 +1051,45 @@ async function buildPages() {
   sweep();
 }
 
-// Fit the natural page size into the stage, honouring fit mode and zoom.
-function fitBox(nat) {
-  const availW = Math.max(80, stage.clientWidth - opt('gap') * 2);
-  const availH = Math.max(80, stage.clientHeight - opt('gap') * 2);
-  const cols = cur.mode === 'paged' ? perScreen() : 1;
-  const w1 = (availW - (cols - 1) * 2) / cols;
-  const zoom = opt('zoom') || 1;
+// The stage size and fit mode are the same for every page in a sweep, so read them once and
+// pass the result down. Reading layout per page inside a write loop is what caused the thrash.
+function fitContext() {
+  return {
+    availW: Math.max(80, stage.clientWidth - opt('gap') * 2),
+    availH: Math.max(80, stage.clientHeight - opt('gap') * 2),
+    cols: cur.mode === 'paged' ? perScreen() : 1,
+    fit: opt('fitMode'),
+    mode: cur.mode,
+  };
+}
+
+// The page's box at zoom 1. Zoom is applied by CSS via --z, never baked in here.
+function fitBase(nat, ctx) {
+  const c = ctx || fitContext();
+  const w1 = (c.availW - (c.cols - 1) * 2) / c.cols;
   const ar = nat.h / nat.w;
   let w;
-  switch (opt('fitMode')) {
-    case 'height': w = availH / ar; break;
-    case 'page': w = Math.min(w1, availH / ar); break;
+  switch (c.fit) {
+    case 'height': w = c.availH / ar; break;
+    case 'page': w = Math.min(w1, c.availH / ar); break;
     case 'actual': w = nat.w; break;
     default: w = w1;
   }
-  if (cur.mode === 'cont-h' && opt('fitMode') === 'width') w = availH / ar;  // a row scrolls sideways: fit the height
-  w = Math.max(40, w * zoom);
+  if (c.mode === 'cont-h' && c.fit === 'width') w = c.availH / ar;  // a row scrolls sideways: fit the height
+  w = Math.max(40, w);
   return { w: Math.round(w), h: Math.round(w * ar) };
+}
+
+// Absolute pixels including zoom, for the few callers that need a concrete size.
+function fitBox(nat, ctx) {
+  const b = fitBase(nat, ctx);
+  const z = opt('zoom') || 1;
+  return { w: Math.round(b.w * z), h: Math.round(b.h * z) };
+}
+
+function setPageBase(el, box) {
+  el.style.setProperty('--w0', box.w);
+  el.style.setProperty('--h0', box.h);
 }
 
 let measureTimer = null;
@@ -1079,17 +1107,19 @@ function scheduleMeasure() {
 const ZOOM_MIN = 0.15, ZOOM_MAX = 8;
 let zoomSettle = null;
 
+// Only for genuine layout changes (window resize, fit mode, page gap) — never for zoom.
+// All layout is read once up front, then only writes happen.
 function resizeBoxes() {
   const n = liveCount();
+  const ctx = fitContext();
   for (let i = 0; i < n; i++) {
     const slot = cur.pages[i];
     if (!slot) continue;
     const nat = (cur.source && cur.source.sizes && cur.source.sizes.get(i)) || cur.lastNatural;
     if (!nat) continue;
-    const box = fitBox(nat);
-    slot.el.style.width = box.w + 'px';
-    slot.el.style.height = box.h + 'px';
+    setPageBase(slot.el, fitBase(nat, ctx));
   }
+  invalidateOffsets();
 }
 
 // Drop the rasterised copies so sweep() redraws them at the new scale; placeholders keep
@@ -1107,38 +1137,67 @@ function invalidateRasters() {
   sweep();
 }
 
+let liveZoom = 1;              // the value CSS is currently showing
+let zoomRect = null;           // surface rect, cached for the duration of a gesture
+let zoomRaf = 0;
+let pendingZoom = null;
+
+// One property write, then let CSS resize the pages. Everything expensive — persisting to
+// the server, re-rasterising, updating the badge — is deferred until the gesture stops.
 function setZoom(z, anchorX, anchorY) {
   if (!cur.book || cur.epub) return;
   z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
-  const prev = opt('zoom') || 1;
-  if (Math.abs(z - prev) < 0.0005) return;
-
-  // anchorX/Y are viewport-relative; convert to content space so the pixel under the
-  // pointer stays under the pointer.
-  const r = surface.getBoundingClientRect();
-  const ax = (anchorX == null ? r.width / 2 : anchorX - r.left);
-  const ay = (anchorY == null ? r.height / 2 : anchorY - r.top);
-  const cx = surface.scrollLeft + ax;
-  const cy = surface.scrollTop + ay;
-  const k = z / prev;
-
-  setOpt('zoom', z, true);
-  resizeBoxes();
-  surface.scrollLeft = cx * k - ax;
-  surface.scrollTop = cy * k - ay;
-
-  clearTimeout(zoomSettle);
-  zoomSettle = setTimeout(invalidateRasters, 170);
-  showZoomBadge(z);
+  if (Math.abs(z - liveZoom) < 0.0004) return;
+  if (!zoomRect) zoomRect = surface.getBoundingClientRect();
+  pendingZoom = {
+    z,
+    ax: anchorX == null ? zoomRect.width / 2 : anchorX - zoomRect.left,
+    ay: anchorY == null ? zoomRect.height / 2 : anchorY - zoomRect.top,
+  };
+  if (zoomRaf) return;
+  zoomRaf = requestAnimationFrame(commitZoomFrame);
 }
 
-function nudgeZoom(factor) { setZoom((opt('zoom') || 1) * factor, null, null); }
+// Runs at most once per frame, no matter how fast the trackpad reports.
+function commitZoomFrame() {
+  zoomRaf = 0;
+  const p = pendingZoom;
+  pendingZoom = null;
+  if (!p || !cur.book) return;
+  const k = p.z / liveZoom;
+  const cx = surface.scrollLeft + p.ax;
+  const cy = surface.scrollTop + p.ay;
+  liveZoom = p.z;
+  surface.style.setProperty('--z', String(p.z));
+  // keep the point under the pointer fixed
+  surface.scrollLeft = cx * k - p.ax;
+  surface.scrollTop = cy * k - p.ay;
+  suppressSweep = true;                 // this scroll is ours, not the user's
+  invalidateOffsets();
+  badgeZoom(p.z);
+  clearTimeout(zoomSettle);
+  zoomSettle = setTimeout(settleZoom, 180);
+}
+
+// Gesture over: persist once, re-rasterise once.
+function settleZoom() {
+  zoomRect = null;
+  suppressSweep = false;
+  setOpt('zoom', liveZoom, true);
+  invalidateRasters();
+}
+
+function nudgeZoom(factor) { setZoom(liveZoom * factor, null, null); }
 function resetZoom() { setZoom(1, null, null); }
 
-let badgeTimer = null;
-function showZoomBadge(z) {
-  toast(Math.round(z * 100) + '%', 900);
-  clearTimeout(badgeTimer);
+// A dedicated element beats reusing toast(): no timers churning per frame.
+let badgeHide = null;
+function badgeZoom(z) {
+  const el = $('zoom-badge');
+  el.textContent = Math.round(z * 100) + '%';
+  el.hidden = false;
+  clearTimeout(badgeHide);
+  badgeHide = setTimeout(() => { el.hidden = true; }, 900);
 }
 
 async function relayout(keepPage) {
@@ -1151,6 +1210,7 @@ async function relayout(keepPage) {
 }
 
 function renderPagedSlots() {
+  invalidateOffsets();
   surface.textContent = '';
   const n = perScreen();
   const pm = opt('pageMode');
@@ -1179,8 +1239,9 @@ function renderPagedSlots() {
 /* ---- the preload window: load inside it, release outside it ---- */
 
 let sweepQueued = false;
+let suppressSweep = false;     // set while zoom is driving scrollLeft/Top itself
 function onScroll() {
-  if (sweepQueued) return;
+  if (suppressSweep || sweepQueued) return;
   sweepQueued = true;
   requestAnimationFrame(() => { sweepQueued = false; sweep(); trackPage(); });
 }
@@ -1190,6 +1251,40 @@ function onScroll() {
 // declared count.
 function liveCount() { return Math.min(cur.count, cur.pages.length); }
 
+/* Offsets are cached and searched, not scanned. The old version read offsetLeft/offsetTop/
+ * offsetWidth/offsetHeight for every page on every scroll frame — ~1,400 forced layout reads
+ * per frame on a 350-page book, which is why scrolling felt heavy on its own and became
+ * unusable while zooming. Now the layout is measured once per change and binary-searched. */
+let offsets = null;            // starts[i] and ends[i] along the scroll axis
+let offsetsAxis = null;
+
+function invalidateOffsets() { offsets = null; }
+
+function buildOffsets() {
+  const n = liveCount();
+  const horiz = cur.mode === 'cont-h';
+  const starts = new Float64Array(n);
+  const ends = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const el = cur.pages[i].el;
+    const a = horiz ? el.offsetLeft : el.offsetTop;
+    starts[i] = a;
+    ends[i] = a + (horiz ? el.offsetWidth : el.offsetHeight);
+  }
+  offsets = { starts, ends, n };
+  offsetsAxis = horiz ? 'h' : 'v';
+}
+
+// first index whose end is past `pos`
+function lowerBound(ends, n, pos) {
+  let lo = 0, hi = n - 1, ans = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (ends[mid] >= pos) { ans = mid; hi = mid - 1; } else lo = mid + 1;
+  }
+  return ans;
+}
+
 function visibleRange() {
   const n = liveCount();
   if (!n) return [0, 0];
@@ -1198,19 +1293,12 @@ function visibleRange() {
     return [s, Math.min(n - 1, s + perScreen() - 1)];
   }
   const horiz = cur.mode === 'cont-h';
+  if (!offsets || offsets.n !== n || offsetsAxis !== (horiz ? 'h' : 'v')) buildOffsets();
   const start = horiz ? surface.scrollLeft : surface.scrollTop;
   const size = horiz ? surface.clientWidth : surface.clientHeight;
-  let lo = n - 1, hi = 0, found = false;
-  for (let i = 0; i < n; i++) {
-    const el = cur.pages[i].el;
-    const a = horiz ? el.offsetLeft : el.offsetTop;
-    const b = a + (horiz ? el.offsetWidth : el.offsetHeight);
-    if (b < start || a > start + size) continue;
-    if (i < lo) lo = i;
-    if (i > hi) hi = i;
-    found = true;
-  }
-  if (!found) return [Math.min(cur.page, cur.count - 1), Math.min(cur.page, cur.count - 1)];
+  const lo = lowerBound(offsets.ends, n, start);
+  let hi = lo;
+  while (hi + 1 < n && offsets.starts[hi + 1] <= start + size) hi++;
   return [lo, hi];
 }
 
@@ -1267,8 +1355,10 @@ function pump() {
     slot.gen = ++slot.liveGen;
     inflight++;
     const el = slot.el;
-    const w = el.offsetWidth || parseInt(el.style.width, 10) || 600;
-    const h = el.offsetHeight || parseInt(el.style.height, 10) || 900;
+    // pages outside the DOM (paged mode) have no offsets, so fall back to the derived box
+    const z = liveZoom || 1;
+    const w = el.offsetWidth || Math.round((+el.style.getPropertyValue('--w0') || 600) * z);
+    const h = el.offsetHeight || Math.round((+el.style.getPropertyValue('--h0') || 900) * z);
     Promise.resolve(cur.source.render(i, el, w, h, slot))
       .then(() => {
         if (slot.token === cur.token && slot.gen === slot.liveGen) {
