@@ -756,6 +756,105 @@ body.pane-open #scrollbar { right: 288px; }
 }
 #toast[hidden] { display: none; }
 
+/* ---------------- first run ----------------
+   Below the titlebar, so the window controls stay reachable. Under #toast (9500) so scan
+   feedback still surfaces, over #modal's backdrop tier so nothing can open behind it. */
+#firstrun {
+  position: fixed; top: var(--tb-h); left: 0; right: 0; bottom: 0; z-index: 8600;
+  display: grid; place-items: center; padding: var(--edge);
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  -webkit-backdrop-filter: blur(26px) saturate(140%);
+  backdrop-filter: blur(26px) saturate(140%);
+}
+body.firstrun #tb-tools { display: none; }
+#fr-card {
+  /* An explicit height rather than `max-height: 100%`: the percentage resolved against an
+     auto-sized grid row, which is sized BY this card, so it never constrained anything and the
+     card grew past the bottom of the window on a short viewport. */
+  width: min(640px, 100%);
+  max-height: calc(100vh - var(--tb-h) - var(--edge) * 2);
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: var(--s6);
+  padding: var(--s7); border-radius: var(--r4);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-line); box-shadow: var(--glass-shadow);
+  animation: frRise .42s var(--ease) both;
+}
+@keyframes frRise { from { opacity: 0; transform: translateY(14px) scale(.985); } to { opacity: 1; transform: none; } }
+
+#fr-steps { display: flex; gap: var(--s3); justify-content: center; }
+#fr-steps i {
+  width: 7px; height: 7px; border-radius: 999px; background: var(--fg-faint); opacity: .35;
+  transition: width var(--slow) var(--ease), opacity var(--slow) var(--ease), background var(--slow) var(--ease);
+}
+#fr-steps i.past { opacity: .8; background: var(--accent); }
+#fr-steps i.on { width: 24px; opacity: 1; background: var(--accent); }
+
+#fr-body { overflow: auto; animation: frStep .3s var(--ease) both; }
+@keyframes frStep { from { opacity: 0; transform: translateX(10px); } to { opacity: 1; transform: none; } }
+.fr-badge {
+  width: 74px; height: 74px; margin: 0 auto var(--s5); border-radius: var(--r3);
+  display: grid; place-items: center; background: var(--bg-3); box-shadow: var(--lift-2);
+}
+.fr-badge img { width: 46px; height: 46px; }
+.fr-h { margin: 0 0 var(--s3); font-size: 25px; font-weight: 650; letter-spacing: -.02em; text-align: center; }
+.fr-p { margin: 0 auto var(--s6); max-width: 48ch; text-align: center; color: var(--fg-dim); font-size: 13.5px; line-height: 1.6; }
+.fr-note { margin: var(--s5) 0 0; text-align: center; color: var(--fg-faint); font-size: 11.5px; }
+
+/* 96px, not 112px: both option steps offer five choices, and 112 only fitted four per row at the
+   card's 552px inner width — leaving a lone orphan on a second row and a needless scrollbar. */
+.fr-grid { display: grid; gap: var(--s4); grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
+.fr-opt {
+  cursor: pointer; padding: var(--s3); border-radius: var(--r3); text-align: center;
+  border: 1px solid var(--line); background: var(--bg-2);
+  transition: transform var(--fast) var(--ease), border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+}
+.fr-opt:hover { transform: translateY(-2px); box-shadow: var(--lift-2); }
+.fr-opt.on { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 38%, transparent); }
+.fr-opt b { font-size: 12px; font-weight: 550; }
+.fr-sw {
+  height: 60px; margin-bottom: var(--s3); border-radius: var(--r2); overflow: hidden;
+  display: grid; place-items: center; font-size: 15px; letter-spacing: -.01em;
+  border: 1px solid var(--glass-line);
+}
+/* Illustrative swatches for the interface themes. Clicking a card applies the real theme to the
+   whole window, so the app itself is the actual preview — these only need to be distinguishable. */
+.fr-sw[data-t="dark"]  { background: #17171a; color: #e8e8ea; }
+.fr-sw[data-t="dim"]   { background: #1f1f23; color: #e8e8ea; }
+.fr-sw[data-t="black"] { background: #000000; color: #e8e8ea; }
+.fr-sw[data-t="light"] { background: #f7f6f3; color: #23221f; }
+.fr-sw[data-t="sepia"] { background: #fbf6ec; color: #3b3122; }
+
+.fr-drop {
+  border: 1px dashed var(--line); border-radius: var(--r3);
+  padding: var(--s7) var(--s5); text-align: center;
+}
+.fr-drop .primary { margin-top: var(--s4); }
+/* minmax(0, 1fr), not the default `auto`: an auto track refuses to shrink below its content's
+   min-content width, and a long nowrap path made the row 798px wide inside a 562px card — which
+   pushed the book count off-screen and gave the panel a horizontal scrollbar. */
+.fr-folders { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); margin-top: var(--s5); }
+.fr-folder {
+  display: flex; align-items: center; gap: var(--s4); font-size: 12.5px;
+  padding: var(--s3) var(--s4); border-radius: var(--r2); background: var(--bg-2);
+  animation: frStep .26s var(--ease) both;
+}
+.fr-folder .p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* flex 0 0 auto so the count is never the thing that gives way when the path is long */
+.fr-folder .n { flex: 0 0 auto; color: var(--fg-faint); font-variant-numeric: tabular-nums; }
+.fr-tally { display: flex; justify-content: center; gap: var(--s7); margin: var(--s6) 0 0; }
+.fr-tally div { text-align: center; }
+.fr-tally b { display: block; font-size: 27px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.fr-tally span { font-size: 11.5px; color: var(--fg-faint); }
+
+#fr-foot { display: flex; align-items: center; gap: var(--s3); }
+#fr-foot .spacer { flex: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  #fr-card, #fr-body, .fr-folder { animation: none; }
+}
+
 
 /* ---------------- progress row (below the cover, not over it) ---------------- */
 .prog { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s3); }

@@ -22,7 +22,21 @@ namespace ShepherdReader
         // User data lives in a stable per-user location so it survives updates and reinstalls.
         // Fully independent of Shepherd Markdown and Shepherd PDF - installing one never touches
         // another's data, per the family convention in RELEASING.md.
-        internal static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Shepherd Reader");
+        internal static string DataDir = ResolveDataDir();
+
+        // SHEPHERD_READER_DATA relocates the whole profile. It exists so the first-run flow and a
+        // cold library can be exercised without going anywhere near a real one - there is no other
+        // way to test "no books, no history" without moving the user's own data out of the way.
+        static string ResolveDataDir()
+        {
+            string over = null;
+            try { over = Environment.GetEnvironmentVariable("SHEPHERD_READER_DATA"); } catch { }
+            if (!string.IsNullOrEmpty(over))
+            {
+                try { return Path.GetFullPath(over); } catch { }
+            }
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Shepherd Reader");
+        }
 
         static void EnsureDataDir()
         {

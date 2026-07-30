@@ -163,6 +163,7 @@ const DEFAULTS = {
   sideOpen: true,
   homeOn: true,
   folderMode: 'roots',        // roots | all
+  firstRunDone: false,        // flipped by the setup flow; see startFirstRun
 };
 
 /* Fireproofing: a settings file can be hand-edited, written by an older build, or left over
@@ -345,7 +346,10 @@ function toast(msg, ms) {
   window.addEventListener('pagehide', flushProgress);
   window.addEventListener('beforeunload', flushProgress);
 
+  // Opening a file straight from Explorer on a fresh profile should read the file, not sit behind
+  // a setup wizard — so an initial book always wins.
   if (lib.initialId) openBook(lib.initialId);
+  else if (!S.firstRunDone) startFirstRun();
 })();
 
 function flushProgress() {
@@ -492,7 +496,11 @@ async function doScan() {
   } catch (_) { toast('Scan failed'); }
 }
 
-window.__folderAdded = async () => { await doScan(); };
+window.__folderAdded = async () => {
+  await doScan();
+  // During setup the folder list is part of the step, so it has to pick up the new counts.
+  if (firstRun.active) frRenderFolders();
+};
 window.__externalOpen = async (path) => {
   await reloadLibrary();
   const b = lib.books.find((x) => x.path === path);
@@ -3221,4 +3229,238 @@ function openSettings() {
       body.appendChild(n);
     }
   });
+}
+
+/* ============================ first run ============================
+ * A fresh profile used to land on the bare "No books yet" panel, which explains nothing and left
+ * every reading default undiscovered. This walks the three choices that actually change how the
+ * app feels — interface theme, where the books live, and the reading surface — and writes them
+ * straight into settings. Gated on S.firstRunDone, so it runs exactly once.
+ *
+ * Each step applies its choice immediately rather than batching at the end: the window itself is
+ * the preview, which is both better to use and one less piece of state to keep in sync.
+ */
+const FR_UI_THEMES = [
+  { id: 'dark', name: 'Dark' },
+  { id: 'dim', name: 'Dim' },
+  { id: 'black', name: 'Black' },
+  { id: 'light', name: 'Light' },
+  { id: 'sepia', name: 'Sepia' },
+];
+
+const FR_STEPS = ['welcome', 'theme', 'folders', 'reading', 'done'];
+const firstRun = { active: false, step: 0, busy: false };
+
+function startFirstRun() {
+  firstRun.active = true;
+  firstRun.step = 0;
+  document.body.classList.add('firstrun');
+  $('firstrun').hidden = false;
+  $('fr-back').onclick = () => frGo(firstRun.step - 1);
+  $('fr-next').onclick = () => frGo(firstRun.step + 1);
+  $('fr-skip').onclick = () => frFinish();
+  frRender();
+}
+
+function frGo(i) {
+  if (firstRun.busy) return;
+  if (i < 0) return;
+  if (i >= FR_STEPS.length) { frFinish(); return; }
+  firstRun.step = i;
+  frRender();
+}
+
+async function frFinish() {
+  if (firstRun.busy) return;
+  firstRun.active = false;
+  S.firstRunDone = true;
+  // Written directly rather than through the debounce: the very next thing a user may do is
+  // close the window, and a first run that replays itself would be worse than any other bug here.
+  try { await api.post('/api/settings', S); } catch (_) { saveSettings(); }
+  $('firstrun').hidden = true;
+  document.body.classList.remove('firstrun');
+  renderGrid();
+  renderHome();
+}
+
+function frRender() {
+  const step = FR_STEPS[firstRun.step];
+  const dots = $('fr-steps');
+  dots.textContent = '';
+  FR_STEPS.forEach((_, i) => {
+    const d = document.createElement('i');
+    if (i === firstRun.step) d.className = 'on';
+    else if (i < firstRun.step) d.className = 'past';
+    dots.appendChild(d);
+  });
+
+  $('fr-back').hidden = firstRun.step === 0;
+  $('fr-skip').hidden = step === 'done';
+  $('fr-next').textContent = step === 'done' ? 'Open my library' : 'Continue';
+
+  const b = $('fr-body');
+  b.textContent = '';
+  // Re-trigger the step transition; without this the animation only plays on first paint.
+  b.style.animation = 'none'; void b.offsetWidth; b.style.animation = '';
+
+  if (step === 'welcome') frStepWelcome(b);
+  else if (step === 'theme') frStepTheme(b);
+  else if (step === 'folders') frStepFolders(b);
+  else if (step === 'reading') frStepReading(b);
+  else frStepDone(b);
+}
+
+function frHead(parent, title, para) {
+  const h = document.createElement('h2'); h.className = 'fr-h'; h.textContent = title;
+  const p = document.createElement('p'); p.className = 'fr-p'; p.textContent = para;
+  parent.append(h, p);
+}
+
+function frStepWelcome(b) {
+  const badge = document.createElement('div');
+  badge.className = 'fr-badge';
+  const img = document.createElement('img');
+  img.src = '/icon.png'; img.alt = '';
+  badge.appendChild(img);
+  b.appendChild(badge);
+  frHead(b, 'Welcome to Shepherd Reader',
+    'A reader for books and comics — PDF, EPUB, CBZ and CBR, with no limit on how many. ' +
+    'Three quick choices and you are reading.');
+}
+
+function frStepTheme(b) {
+  frHead(b, 'Choose your interface',
+    'This is the app around your books. Pick one to see it applied straight away — you can change it any time in Settings.');
+  const grid = document.createElement('div');
+  grid.className = 'fr-grid';
+  for (const t of FR_UI_THEMES) {
+    const o = document.createElement('button');
+    o.type = 'button';
+    o.className = 'fr-opt' + (S.theme === t.id ? ' on' : '');
+    o.setAttribute('aria-pressed', S.theme === t.id ? 'true' : 'false');
+    const sw = document.createElement('div');
+    sw.className = 'fr-sw'; sw.dataset.t = t.id; sw.textContent = 'Aa';
+    const nm = document.createElement('b'); nm.textContent = t.name;
+    o.append(sw, nm);
+    o.onclick = () => {
+      S.theme = t.id; saveSettings(); applyTheme();
+      grid.querySelectorAll('.fr-opt').forEach((x) => {
+        x.classList.toggle('on', x === o);
+        x.setAttribute('aria-pressed', x === o ? 'true' : 'false');
+      });
+    };
+    grid.appendChild(o);
+  }
+  b.appendChild(grid);
+}
+
+function frStepFolders(b) {
+  frHead(b, 'Where are your books?',
+    'Point Shepherd Reader at the folders that hold them. Sub-folders are included, and nothing is ever moved or modified.');
+
+  const drop = document.createElement('div');
+  drop.className = 'fr-drop';
+  const hint = document.createElement('div');
+  hint.style.color = 'var(--fg-dim)';
+  hint.style.fontSize = '12.5px';
+  hint.textContent = 'PDF, EPUB, CBZ and CBR';
+  const pick = document.createElement('button');
+  pick.className = 'primary'; pick.type = 'button'; pick.textContent = 'Choose folder';
+  pick.onclick = () => host.pickFolder();
+  drop.append(hint, pick);
+  b.appendChild(drop);
+
+  const list = document.createElement('div');
+  list.className = 'fr-folders';
+  list.id = 'fr-folders';
+  b.appendChild(list);
+  frRenderFolders();
+
+  const note = document.createElement('p');
+  note.className = 'fr-note';
+  note.textContent = 'You can add more folders later from the sidebar.';
+  b.appendChild(note);
+}
+
+function frRenderFolders() {
+  const list = $('fr-folders');
+  if (!list) return;
+  list.textContent = '';
+  for (const r of (lib.roots || [])) {
+    const row = document.createElement('div');
+    row.className = 'fr-folder';
+    const p = document.createElement('span');
+    p.className = 'p'; p.textContent = r.path; p.title = r.path;
+    const n = document.createElement('span');
+    n.className = 'n';
+    const c = countInRoot(r.path);
+    n.textContent = c === 1 ? '1 book' : c.toLocaleString() + ' books';
+    row.append(p, n);
+    list.appendChild(row);
+  }
+}
+
+function countInRoot(path) {
+  const pre = String(path || '').toLowerCase();
+  let n = 0;
+  for (const bk of lib.books) {
+    if (bk.hidden || bk.missing) continue;
+    if (String(bk.path || '').toLowerCase().startsWith(pre)) n++;
+  }
+  return n;
+}
+
+function frStepReading(b) {
+  frHead(b, 'Pick a reading surface',
+    'The paper your pages sit on. Sepia is an easy default for long sessions; Night suits a dark room.');
+  const grid = document.createElement('div');
+  grid.className = 'fr-grid';
+  for (const t of PAGE_THEMES) {
+    if (t.id === 'custom') continue;    // needs two colour pickers; belongs in Settings, not here
+    const o = document.createElement('button');
+    o.type = 'button';
+    o.className = 'fr-opt' + (S.pageTheme === t.id ? ' on' : '');
+    o.setAttribute('aria-pressed', S.pageTheme === t.id ? 'true' : 'false');
+    const sw = document.createElement('div');
+    sw.className = 'fr-sw';
+    // Straight from PAGE_THEMES, so these previews cannot drift from the real surfaces.
+    sw.style.background = t.bg; sw.style.color = t.fg;
+    sw.textContent = 'Aa';
+    const nm = document.createElement('b'); nm.textContent = t.name;
+    o.append(sw, nm);
+    o.onclick = () => {
+      S.pageTheme = t.id; saveSettings(); applyPageTheme();
+      grid.querySelectorAll('.fr-opt').forEach((x) => {
+        x.classList.toggle('on', x === o);
+        x.setAttribute('aria-pressed', x === o ? 'true' : 'false');
+      });
+    };
+    grid.appendChild(o);
+  }
+  b.appendChild(grid);
+  const note = document.createElement('p');
+  note.className = 'fr-note';
+  note.textContent = 'Books open in sideways continuous scroll, fitted to the window height. Press P or F to change either.';
+  b.appendChild(note);
+}
+
+function frStepDone(b) {
+  const books = (lib.books || []).filter((x) => !x.hidden && !x.missing).length;
+  const roots = (lib.roots || []).length;
+  frHead(b, books ? 'Your library is ready' : 'You are all set',
+    books
+      ? 'Covers fill in as you browse. Everything below is yours to read.'
+      : 'No folders added yet — use Add folder in the sidebar whenever you are ready.');
+  if (books) {
+    const tally = document.createElement('div');
+    tally.className = 'fr-tally';
+    for (const [v, l] of [[books.toLocaleString(), books === 1 ? 'book' : 'books'],
+                          [String(roots), roots === 1 ? 'folder' : 'folders']]) {
+      const d = document.createElement('div');
+      const n = document.createElement('b'); n.textContent = v;
+      const s = document.createElement('span'); s.textContent = l;
+      d.append(n, s); tally.appendChild(d);
+    }
+    b.appendChild(tally);
+  }
 }

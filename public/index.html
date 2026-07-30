@@ -207,6 +207,21 @@
   </div>
 </div>
 
+<!-- ============================= FIRST RUN ============================= -->
+<!-- Starts below the titlebar on purpose, so the window controls stay reachable while it is up. -->
+<div id="firstrun" hidden>
+  <div id="fr-card">
+    <div id="fr-steps" aria-hidden="true"></div>
+    <div id="fr-body"></div>
+    <div id="fr-foot">
+      <button class="ghost" id="fr-back">Back</button>
+      <div class="spacer"></div>
+      <button class="ghost" id="fr-skip">Set up later</button>
+      <button class="primary" id="fr-next">Continue</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" hidden></div>
 
 <script src="/lib/pdf.min.js"></script>
