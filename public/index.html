@@ -31,6 +31,7 @@
     <button class="tbtn" id="btn-back"      title="Back to library (Backspace)" hidden>&#8592;</button>
     <button class="tbtn" id="btn-pagemode"  title="Page mode (P)" hidden></button>
     <button class="tbtn" id="btn-fitmode"   title="Fit mode (F)" hidden></button>
+    <button class="tbtn accent" id="btn-zoomreset" title="Back to 100% (0)" hidden>100%</button>
     <button class="tbtn" id="btn-manga"     title="Manga / right-to-left (M)" hidden>RTL</button>
     <button class="tbtn" id="btn-axis"      title="Scroll direction" hidden></button>
     <button class="tbtn" id="btn-bookmark"  title="Bookmark this page (B)" hidden>&#9741;</button>
@@ -61,7 +62,11 @@
         <button class="nav-item" data-filter="finished">Finished <span class="cnt" id="cnt-finished"></span></button>
         <button class="nav-item" data-filter="favorite">Favourites <span class="cnt" id="cnt-favorite"></span></button>
       </nav>
-      <div class="side-label">Folders</div>
+      <div class="side-label">
+        Folders
+        <button id="folder-mode" title="Switch between library roots and every folder">All</button>
+      </div>
+      <div id="az-strip" hidden></div>
       <div id="roots"></div>
       <div class="side-foot">
         <button class="ghost" id="btn-addfolder">Add folder</button>

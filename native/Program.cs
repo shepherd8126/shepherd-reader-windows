@@ -530,13 +530,20 @@ namespace ShepherdReader
                     // and set the monitor's full bounds explicitly.
                     if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
                     Bounds = Screen.FromControl(this).Bounds;
-                    TopMost = true;
+                    // Deliberately NOT TopMost: it parks the window above every other app
+                    // including dialogs, and if anything goes wrong while exiting you are left
+                    // with an un-dismissable window. Owning the monitor bounds is enough.
+                    Activate();
                 }
                 else
                 {
-                    TopMost = false;
-                    if (preFullscreen != Rectangle.Empty) Bounds = ClampToWorkArea(preFullscreen);
+                    // restore in a fixed order so a stale saved rect cannot strand the window
+                    Rectangle back = (preFullscreen != Rectangle.Empty)
+                        ? ClampToWorkArea(preFullscreen)
+                        : ClampToWorkArea(new Rectangle(0, 0, 1200, 820));
+                    Bounds = back;
                     if (preFullscreenState == FormWindowState.Maximized) WindowState = FormWindowState.Maximized;
+                    preFullscreen = Rectangle.Empty;
                 }
                 isFullscreen = on;
                 if (web != null && web.CoreWebView2 != null)

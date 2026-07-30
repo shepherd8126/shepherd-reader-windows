@@ -305,6 +305,28 @@ namespace ShepherdReader
                 foreach (object o in sh) { Shelf s = Shelf.FromJson(o); if (s != null) shelves.Add(s); }
         }
 
+        /* Reading a book patches the index roughly every 700ms, and Save() rewrites the WHOLE
+         * file — about 933KB for 1,957 books. That is a megabyte of disk churn per second for
+         * what is usually a single changed integer. Coalesce: mark dirty, flush at most every
+         * few seconds, and always flush on shutdown so nothing is lost.
+         */
+        const int SaveDebounceMs = 4000;
+        System.Threading.Timer saveTimer;
+        readonly object saveGate = new object();
+
+        public void SaveSoon()
+        {
+            lock (saveGate)
+            {
+                if (saveTimer == null)
+                    saveTimer = new System.Threading.Timer(delegate { Save(); }, null, SaveDebounceMs, System.Threading.Timeout.Infinite);
+                else
+                    saveTimer.Change(SaveDebounceMs, System.Threading.Timeout.Infinite);
+            }
+        }
+
+        public void Flush() { Save(); }
+
         public void Save()
         {
             string text;

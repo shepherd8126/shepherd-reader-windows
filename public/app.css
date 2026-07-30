@@ -73,7 +73,9 @@ body[data-theme="light"] {
   --lift-3: 0 4px 8px rgba(60,55,45,.12), 0 18px 46px rgba(60,55,45,.18);
   --bg: #f7f6f3; --bg-2: #ffffff; --bg-3: #eceae5;
   --fg: #1c1c1e; --fg-dim: #5f5f68; --fg-faint: #96969e;
-  --line: #dcdad4; --accent: #FE7E34; --page-bg: #e6e4df;
+  /* #FE7E34 is tuned for a dark surface; on white it glares and its contrast is marginal.
+     A deeper burnt orange keeps the family identity and actually reads as text. */
+  --line: #dcdad4; --accent: #C85F1B; --accent-fg: #ffffff; --page-bg: #e6e4df;
   --shadow: 0 2px 10px rgba(0,0,0,.12);
   --glass: rgba(255, 255, 255, .74);
   --glass-hi: rgba(255, 255, 255, .8);
@@ -88,7 +90,9 @@ body[data-theme="sepia"] {
   --lift-3: 0 4px 8px rgba(90,70,35,.14), 0 18px 46px rgba(90,70,35,.20);
   --bg: #f3ece0; --bg-2: #fbf6ec; --bg-3: #e6dbc7;
   --fg: #33291c; --fg-dim: #6a5b44; --fg-faint: #9a8a6f;
-  --line: #ddd0b8; --accent: #FE7E34; --page-bg: #e8dfcc;
+  /* orange fought the cream; a saddle brown belongs to this palette instead of sitting on top
+     of it, and still carries enough saturation to mark state */
+  --line: #ddd0b8; --accent: #8B5A2B; --accent-fg: #fdf8ee; --page-bg: #e8dfcc;
   --shadow: 0 2px 10px rgba(90,70,35,.16);
   --glass: rgba(251, 246, 236, .78);
   --glass-hi: rgba(255, 255, 255, .75);
@@ -186,7 +190,8 @@ body.fullscreen #titlebar {
   transform: translateY(-100%); transition: transform .22s cubic-bezier(.2,.7,.3,1);
 }
 body.fullscreen #titlebar:hover,
-body.fullscreen #titlebar:focus-within { transform: none; }
+body.fullscreen #titlebar:focus-within,
+body.fullscreen.reveal-top #titlebar { transform: none; }
 body.fullscreen #shell { height: 100%; }
 body.fullscreen #stage { inset: 0; }
 /* Footer layout = Hidden left a dead 32px band of page background at the bottom */
@@ -194,7 +199,8 @@ body.no-footer #stage { inset: 0; }
 body.fullscreen #scrollbar {
   transform: translateY(100%); transition: transform .22s cubic-bezier(.2,.7,.3,1);
 }
-body.fullscreen #scrollbar:hover { transform: none; }
+body.fullscreen #scrollbar:hover,
+body.fullscreen.reveal-bottom #scrollbar { transform: none; }
 /* a thin hover target so the hidden chrome is discoverable at all */
 body.fullscreen #titlebar::after {
   content: ''; position: absolute; left: 0; right: 0; top: 100%; height: 8px;
@@ -384,9 +390,41 @@ body[data-view="reader"] #library { display: none; }
 .fav-btn:hover { color: #FFC53D; transform: scale(1.1); }
 
 
-.tile .done { position: absolute; inset: 0; background: rgba(0,0,0,.35); display: grid; place-items: center; color: #fff; font-size: 20px; }
-.tile .t { margin-top: var(--s3); font-size: 12.5px; line-height: 1.35; max-height: 2.7em; overflow: hidden; letter-spacing: -.005em; }
-.tile .a { color: var(--fg-faint); font-size: 11.5px; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A corner badge, not a full-cover scrim. Dimming the whole artwork by 35% made finished books
+   look like they had failed to load — which is exactly how they were reported. */
+.tile .done {
+  position: absolute; top: 6px; right: 6px; z-index: 2;
+  width: 22px; height: 22px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 12px; line-height: 1;
+  color: #fff; background: color-mix(in srgb, var(--accent) 88%, #000);
+  border: 1px solid rgba(255,255,255,.22);
+  box-shadow: 0 1px 4px rgba(0,0,0,.4);
+}
+/* the format badge moves aside when a finished badge is present */
+.tile .done ~ .badge, .tile .badge { top: 6px; right: 6px; }
+.tile .done + .badge, .art:has(.done) .badge { right: 32px; }
+
+/* a legible placeholder: readable title on a neutral card until the cover arrives, rather than
+   a saturated dominant-colour block that reads as a broken image */
+.tile .art .ph, .hero .art .ph {
+  background: color-mix(in srgb, var(--bg-3) 88%, transparent);
+  color: var(--fg-dim); width: 100%; height: 100%;
+  display: grid; place-items: center; text-align: center;
+  padding: var(--s4); line-height: 1.4; font-size: 11px;
+}
+/* Fixed rhythm so the progress row lands at the same offset on every tile. It used to sit
+   directly after the title, so a one-line title put it 17px higher than a two-line one and the
+   bars marched up and down across the grid. */
+.tile { display: grid; grid-template-rows: auto 2.7em 1.15em auto; }
+.tile .t {
+  margin-top: var(--s3); font-size: 12.5px; line-height: 1.35;
+  height: 2.7em; overflow: hidden; letter-spacing: -.005em;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.tile .a { color: var(--fg-faint); font-size: 11.5px; height: 1.15em; line-height: 1.15em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* mini cards carry no text, so they only need the art + progress rows */
+.tile.mini { grid-template-rows: auto auto; }
+.hero { display: grid; grid-template-rows: auto auto auto; }
 .tile.missing .art { opacity: .4; }
 
 #empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 10px; text-align: center; padding: 40px; }
@@ -431,7 +469,11 @@ body.pane-open #stage { right: 288px; }
    taller than the viewport. Vertical auto margins centre the spread when it does fit,
    without the flex-centring clip that `align-items: center` causes when it doesn't. */
 #pages[data-mode="paged"] {
-  display: flex; align-items: flex-start; justify-content: center;
+  display: flex; align-items: flex-start;
+  /* `safe center` centres while there is room and falls back to start once the content
+     overflows. Plain `center` on an overflowing flex line puts the left of the spread at a
+     negative offset that no amount of scrolling can reach — zooming in simply lost it. */
+  justify-content: safe center;
   gap: 2px; padding: var(--edge, 16px);
 }
 #pages[data-mode="paged"] .pg { margin-top: auto; margin-bottom: auto; }
@@ -484,6 +526,17 @@ body.pane-open #stage { right: 288px; }
   border-radius: 8px; user-select: text; cursor: auto;
 }
 .epub-doc img, .epub-doc svg { max-width: 100%; height: auto; }
+/* An EPUB's embedded illustrations are bitmaps inside flowed text, so a dark page theme left
+   them glaring white while the prose went dark. Retint them with the same filter the PDF/comic
+   bitmaps get — --page-filter is `none` on the light themes, so this costs nothing there. */
+.epub-doc img, .epub-doc svg, .epub-doc image, .epub-doc video { filter: var(--page-filter, none); }
+/* inline styles inside a book routinely hard-code white backgrounds and black text */
+.epub-doc [style*="background"], .epub-doc table, .epub-doc td, .epub-doc th,
+.epub-doc pre, .epub-doc code, .epub-doc blockquote {
+  background-color: transparent !important;
+  color: inherit;
+}
+.epub-doc * { border-color: color-mix(in srgb, var(--page-fg) 22%, transparent); }
 .epub-doc a { color: var(--accent); }
 .epub-doc h1, .epub-doc h2, .epub-doc h3 { line-height: 1.25; }
 /* column pagination for epub in paged mode */
@@ -670,7 +723,30 @@ body.pane-open #scrollbar { right: 288px; }
 .side-head { padding: var(--edge) var(--edge) var(--s4); }
 #nav { padding: 0 var(--s4); gap: var(--s1); }
 .nav-item { height: 32px; padding: 0 var(--s4); border-radius: var(--r2); font-size: 13px; }
-.side-label { padding: var(--s6) var(--edge) var(--s3); }
+.side-label {
+  padding: var(--s6) var(--edge) var(--s3);
+  display: flex; align-items: baseline; gap: var(--s3);
+}
+#folder-mode {
+  margin-left: auto; font-size: 10px; letter-spacing: .04em; text-transform: none;
+  color: var(--fg-dim); padding: 2px 8px; border-radius: 999px;
+  background: var(--bg-3); transition: background var(--fast), color var(--fast);
+}
+#folder-mode:hover { background: var(--accent); color: var(--accent-fg); }
+
+/* A-Z jump strip — the fast way into a folder list hundreds long */
+#az-strip {
+  display: flex; flex-wrap: wrap; gap: 1px;
+  padding: 0 var(--s4) var(--s3);
+}
+.az {
+  min-width: 17px; height: 17px; border-radius: 4px;
+  font-size: 9.5px; font-weight: 600; color: var(--fg-faint);
+  display: grid; place-items: center;
+  transition: background var(--fast), color var(--fast);
+}
+.az:hover { background: var(--accent); color: var(--accent-fg); }
+.root .cnt { margin-left: auto; font-size: 10.5px; }
 #roots { padding: 0 var(--s4); }
 .root { height: 30px; padding: 0 var(--s4); border-radius: var(--r2); }
 .side-foot { padding: var(--s4) var(--edge) var(--edge); gap: var(--s3); }

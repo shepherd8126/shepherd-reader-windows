@@ -53,14 +53,37 @@ window.__winState = (s) => document.body.classList.toggle('maximized', s === 'ma
  * chrome so nothing but the book is on screen. Esc and F11 both leave. */
 let isFullscreen = false;
 window.__fullscreen = (on) => {
+  const entering = !!on && !isFullscreen;
   isFullscreen = !!on;
   document.body.classList.toggle('fullscreen', isFullscreen);
+  if (!isFullscreen) document.body.classList.remove('reveal-top', 'reveal-bottom');
+  if (entering) toast('Esc or F11 to exit full screen', 2600);
   if (typeof updateChrome === 'function' && cur && cur.book) updateChrome();
   // the stage changed size, so page boxes and the offset cache are both stale
   if (cur && cur.book) { requestAnimationFrame(() => { resizeBoxes(); invalidateOffsets(); sweep(); }); }
 };
 function toggleFullscreen(on) {
   host.send({ cmd: 'fullscreen', on: on === undefined ? !isFullscreen : !!on });
+}
+
+/* Chrome reveal in fullscreen. An 8px hover strip was technically enough and practically
+ * undiscoverable — you had to already know it was there. Approaching either edge with the
+ * pointer brings the bar back, which is the behaviour people already expect from video players
+ * and native fullscreen. */
+const REVEAL_ZONE = 64;
+function wireFullscreenReveal() {
+  window.addEventListener('mousemove', (e) => {
+    if (!isFullscreen) return;
+    document.body.classList.toggle('reveal-top', e.clientY <= REVEAL_ZONE);
+    document.body.classList.toggle('reveal-bottom', e.clientY >= window.innerHeight - REVEAL_ZONE);
+  }, { passive: true });
+
+  // double-click the page to leave, the same gesture that enters fullscreen in most viewers
+  stage.addEventListener('dblclick', (e) => {
+    if (!isFullscreen) return;
+    if (e.target.closest('a, button, .textlayer')) return;
+    toggleFullscreen(false);
+  });
 }
 
 function syncNativeTheme() {
@@ -139,6 +162,7 @@ const DEFAULTS = {
   libView: 'grid',            // grid | list
   sideOpen: true,
   homeOn: true,
+  folderMode: 'roots',        // roots | all
 };
 
 /* Fireproofing: a settings file can be hand-edited, written by an older build, or left over
@@ -157,6 +181,7 @@ const ENUMS = {
   groupBy: ['none', 'folder', 'series', 'author', 'type', 'status'],
   sortBy: ['name', 'author', 'series', 'added', 'lastRead', 'progress', 'pages', 'size'],
   libView: ['grid', 'list'],
+  folderMode: ['roots', 'all'],
 };
 
 const NUM_BOUNDS = {
@@ -302,6 +327,7 @@ function toast(msg, ms) {
   $('sort-by').value = S.sortBy;
   $('tile-size').value = S.tileSize;
   $('sort-dir').textContent = S.sortDesc ? '↓' : '↑';
+  folderMode = S.folderMode;
   applyLibView();
   applySidebar();
   applyFooter();
@@ -312,6 +338,7 @@ function toast(msg, ms) {
   wireLibrary();
   wireReader();
   wireKeys();
+  wireFullscreenReveal();
 
   // The progress patch is debounced 700ms, so closing the window straight from the reader threw
   // away the last few seconds of reading. keepalive lets the request outlive the page.
@@ -387,6 +414,12 @@ function applyLibView() {
 
 function wireLibrary() {
   $('btn-side').onclick = toggleSidebar;
+  $('folder-mode').onclick = () => {
+    folderMode = folderMode === 'all' ? 'roots' : 'all';
+    S.folderMode = folderMode;
+    saveSettings();
+    renderRoots();
+  };
   $('home-lib').onclick = () => { $('grid').scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   $('home-favall').onclick = () => {
     filter = 'favorite'; activeRoot = null;
@@ -442,9 +475,104 @@ window.__externalOpen = async (path) => {
   if (b) openBook(b.id);
 };
 
+/* ---------------- folder navigation ----------------
+ * Two roots over 1,957 books is not navigable. "All folders" lists every directory that actually
+ * contains books, alphabetically, with counts and an A-Z strip that jumps straight to a letter —
+ * which is the fast way through a library this size.
+ */
+let folderMode = 'roots';        // roots | all
+
+function folderList() {
+  // Every directory that directly holds a book.
+  const dirs = new Set();
+  for (const b of lib.books) {
+    if (b.hidden) continue;
+    const i = (b.path || '').lastIndexOf('\\');
+    if (i > 0) dirs.add(b.path.slice(0, i));
+  }
+  /* Count DESCENDANTS, not just direct children. Clicking a folder shows everything beneath it
+   * (underRoot matches by prefix), so a direct-children count contradicted the view — "114" in
+   * the sidebar, 117 books on screen. Walk each book's ancestor chain instead. */
+  const counts = new Map();
+  for (const d of dirs) counts.set(d, 0);
+  for (const b of lib.books) {
+    if (b.hidden) continue;
+    let dir = (b.path || '');
+    let cut = dir.lastIndexOf('\\');
+    dir = cut > 0 ? dir.slice(0, cut) : '';
+    while (dir) {
+      if (counts.has(dir)) counts.set(dir, counts.get(dir) + 1);
+      cut = dir.lastIndexOf('\\');
+      if (cut <= 2) break;                     // stop at the drive root
+      dir = dir.slice(0, cut);
+    }
+  }
+  return [...counts.entries()]
+    .map(([path, n]) => ({ path, n, name: path.slice(path.lastIndexOf('\\') + 1) || path }))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+function renderAzStrip(folders) {
+  const strip = $('az-strip');
+  strip.textContent = '';
+  if (folderMode !== 'all' || !folders.length) { strip.hidden = true; return; }
+  strip.hidden = false;
+  const letters = new Map();
+  for (const f of folders) {
+    const ch = (f.name[0] || '#').toUpperCase();
+    const key = /[A-Z]/.test(ch) ? ch : '#';
+    if (!letters.has(key)) letters.set(key, f.path);
+  }
+  for (const [ch, path] of letters) {
+    const b = document.createElement('button');
+    b.className = 'az';
+    b.textContent = ch;
+    b.title = 'Jump to ' + ch;
+    b.onclick = () => {
+      const el = $('roots').querySelector('[data-path="' + cssEscape(path) + '"]');
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+    strip.appendChild(b);
+  }
+}
+
+function cssEscape(s) { return String(s).replace(/["\\]/g, '\\$&'); }
+
 function renderRoots() {
   const box = $('roots');
   box.textContent = '';
+  $('folder-mode').textContent = folderMode === 'all' ? 'Roots' : 'All';
+  $('folder-mode').title = folderMode === 'all'
+    ? 'Show only the folders you added'
+    : 'Show every folder that contains books';
+
+  if (folderMode === 'all') {
+    const folders = folderList();
+    renderAzStrip(folders);
+    for (const f of folders) {
+      const el = document.createElement('div');
+      el.className = 'root' + (activeRoot === f.path ? ' active' : '');
+      el.dataset.path = f.path;
+      el.title = f.path;
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = f.name;
+      const cnt = document.createElement('span');
+      cnt.className = 'cnt';
+      cnt.textContent = String(f.n);
+      el.append(nm, cnt);
+      el.onclick = () => {
+        activeRoot = activeRoot === f.path ? null : f.path;
+        filter = 'all';
+        document.querySelectorAll('.nav-item').forEach((x) => x.classList.toggle('active', x.dataset.filter === 'all'));
+        renderRoots(); renderGrid(); $('scroller').scrollTop = 0;
+      };
+      box.appendChild(el);
+    }
+    return;
+  }
+
+  renderAzStrip([]);
   for (const r of lib.roots) {
     const el = document.createElement('div');
     el.className = 'root' + (activeRoot === r.path ? ' active' : '');
@@ -666,12 +794,6 @@ function heroCard(b) {
   a.textContent = [b.author, pct > 0 ? pct + '% read' : null].filter(Boolean).join(' · ');
   meta.append(t, a);
 
-  const go = document.createElement('button');
-  go.className = 'resume';
-  go.textContent = pct > 0 ? 'Resume reading' : 'Start reading';
-  go.onclick = (e) => { e.stopPropagation(); openBook(b.id); };
-  meta.appendChild(go);
-
   el.append(art, meta, progressRow(b));
   el.onclick = () => openBook(b.id);
   el.oncontextmenu = (e) => { e.preventDefault(); bookMenu(b); };
@@ -852,11 +974,26 @@ function queueCover(tileEl) {
   pumpCovers();
 }
 
+/* The slot must be released no matter what. A hung getDocument used to hold one of the three
+ * slots forever, and three of those stalled the whole queue — which is why some thumbnails never
+ * appeared however long you waited. The outer timeout guarantees release even if loadCover's own
+ * guards are somehow bypassed. */
 function pumpCovers() {
   while (coverBusy < 3 && coverQueue.length) {
     const t = coverQueue.shift();
     coverBusy++;
-    loadCover(t).finally(() => { coverBusy--; pumpCovers(); });
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      coverBusy--;
+      pumpCovers();
+    };
+    const bail = setTimeout(release, 45000);
+    Promise.resolve()
+      .then(() => loadCover(t))
+      .catch(() => {})
+      .finally(() => { clearTimeout(bail); release(); });
   }
 }
 
@@ -881,27 +1018,83 @@ async function loadCover(tileEl) {
   try {
     const head = await fetch(url, { method: 'GET' });
     if (head.ok) { show(url); return; }
-  } catch (_) { return; }
+  } catch (_) { /* fall through to rendering one */ }
 
   if (b.type !== 'pdf') return;
+  if ((coverFails.get(b.id) || 0) >= 3) return;      // genuinely unrenderable; stop retrying
+
+  let doc = null;
   try {
-    const doc = await pdfjsLib.getDocument({ url: '/api/pdf?id=' + encodeURIComponent(b.id), rangeChunkSize: 262144 }).promise;
+    /* disableRange matters as much here as it does for reading. This used to request the PDF with
+     * range enabled while the server answers Connection: close, so for a minority of files the
+     * page data was not there when render() resolved — producing a BLANK canvas that was then
+     * saved to disk as the cover. 29 of 679 cached covers were solid rectangles, and because they
+     * were cached they could never recover. Same config as PdfSource.open. */
+    const task = pdfjsLib.getDocument({
+      url: '/api/pdf?id=' + encodeURIComponent(b.id),
+      disableRange: true, disableStream: false, disableAutoFetch: false,
+    });
+    task.onPassword = () => { try { task.destroy(); } catch (_) {} };
+    doc = await withTimeout(30000, 'rendering a cover', task.promise);
+
     const page = await doc.getPage(1);
     const vp1 = page.getViewport({ scale: 1 });
     const scale = Math.min(2, 420 / vp1.width);
     const vp = page.getViewport({ scale });
     const cv = document.createElement('canvas');
-    cv.width = Math.floor(vp.width); cv.height = Math.floor(vp.height);
-    await page.render({ canvasContext: cv.getContext('2d', { alpha: false }), viewport: vp }).promise;
+    cv.width = Math.max(1, Math.floor(vp.width));
+    cv.height = Math.max(1, Math.floor(vp.height));
+    const ctx = cv.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    await withTimeout(25000, 'rasterising a cover', page.render({ canvasContext: ctx, viewport: vp }).promise);
+
+    // Never cache a blank. A uniform canvas means the render produced nothing, and saving it
+    // would poison this book's cover permanently.
+    if (!hasDetail(cv)) {
+      coverFails.set(b.id, (coverFails.get(b.id) || 0) + 1);
+      host.log('warn', 'blank cover render, not caching: ' + b.name);
+      return;
+    }
+
     const color = dominantColor(cv);
     const blob = await new Promise((res) => cv.toBlob(res, 'image/png'));
     if (blob) {
       await api.postRaw(url + '&color=' + encodeURIComponent(color), blob);
       b.hasCover = true; b.color = color;
       show(URL.createObjectURL(blob));
+      coverFails.delete(b.id);
     }
-    doc.destroy();
-  } catch (_) { /* a cover is cosmetic — never surface a failure */ }
+  } catch (e) {
+    coverFails.set(b.id, (coverFails.get(b.id) || 0) + 1);
+  } finally {
+    if (doc) { try { doc.destroy(); } catch (_) {} }   // leaked on every error path before
+  }
+}
+
+const coverFails = new Map();
+
+/* Is there actually a page on this canvas? Sample a grid and look for variation. A solid fill
+ * (however it arose) means the render failed, and the whole point is to not persist that. */
+function hasDetail(canvas) {
+  try {
+    const w = canvas.width, h = canvas.height;
+    if (w < 4 || h < 4) return false;
+    const ctx = canvas.getContext('2d');
+    const step = 9;
+    let first = null, distinct = 0;
+    for (let x = 1; x < w; x += Math.max(1, Math.floor(w / step))) {
+      for (let y = 1; y < h; y += Math.max(1, Math.floor(h / step))) {
+        const d = ctx.getImageData(x, y, 1, 1).data;
+        const v = (d[0] << 16) | (d[1] << 8) | d[2];
+        if (first === null) { first = v; continue; }
+        if (Math.abs(((v >> 16) & 255) - ((first >> 16) & 255)) > 6 ||
+            Math.abs(((v >> 8) & 255) - ((first >> 8) & 255)) > 6 ||
+            Math.abs((v & 255) - (first & 255)) > 6) { distinct++; }
+      }
+    }
+    return distinct >= 3;
+  } catch (_) { return true; }    // can't tell: don't block a real cover
 }
 
 // Average the cover down to one colour, used as the tile background before the image lands.
@@ -1165,10 +1358,28 @@ class ComicSource {
 
   async natural(i) {
     if (this.sizes.has(i)) return this.sizes.get(i);
-    // Image dimensions aren't known until a decode happens. Estimating from the first page
-    // keeps placeholders correct for the overwhelmingly common uniform-size comic, and each
-    // page corrects itself the moment it actually loads.
-    return { w: 1000, h: Math.round(1000 * this.aspect) };
+    /* Page 0's real pixel size is worth one decode up front: 'Actual size' means 1:1 with the
+     * source, and a hardcoded 1000px guess made it neither 1:1 nor stable — every page jumped as
+     * it loaded. One probe fixes both, and the result seeds every other placeholder. */
+    if (i === 0 && !this.probed) {
+      this.probed = true;
+      try {
+        const s = await new Promise((res, rej) => {
+          const im = new Image();
+          im.onload = () => res({ w: im.naturalWidth, h: im.naturalHeight });
+          im.onerror = rej;
+          im.src = this.url(0);
+        });
+        if (s.w && s.h) {
+          this.sizes.set(0, s);
+          this.aspect = s.h / s.w;
+          this.gotAspect = true;
+          return s;
+        }
+      } catch (_) { /* fall through to the estimate */ }
+    }
+    const w = this.gotAspect && this.sizes.has(0) ? this.sizes.get(0).w : 1000;
+    return { w, h: Math.round(w * this.aspect) };
   }
 
   render(i, el, w, h, slot) {
@@ -1223,6 +1434,7 @@ function qualityBudget() {
 function wireReader() {
   $('btn-back').onclick = closeBook;
   $('btn-fav').onclick = () => { if (cur.book) { toggleFavourite(cur.book, null); updateChrome(); } };
+  $('btn-zoomreset').onclick = resetZoom;
   $('btn-full').onclick = toggleFullscreen;
   $('btn-toc').onclick = togglePane;
   $('toc-close').onclick = togglePane;
@@ -1285,8 +1497,10 @@ function wireReader() {
         // target — the gesture moves once and then stalls.
         // Clamp first: a trackpad pinch reports deltaY of ~1-10 per event, a mouse
         // ctrl+wheel notch reports 100+. Without a clamp one notch would jump 60%.
+        // /110 rather than /180 — the gesture covers useful zoom range in fewer fingers'
+        // worth of travel without becoming twitchy.
         const d = Math.max(-50, Math.min(50, e.deltaY));
-        setZoom(liveZoom * Math.exp(-d / 180), e.clientX, e.clientY);
+        setZoom(liveZoom * Math.exp(-d / 110), e.clientX, e.clientY);
       }
       e.preventDefault();
       return;
@@ -1792,6 +2006,17 @@ function badgeZoom(z) {
   el.hidden = false;
   clearTimeout(badgeHide);
   badgeHide = setTimeout(() => { el.hidden = true; }, 900);
+  updateZoomReset();
+}
+
+// A way back to 100% that does not require remembering a keyboard shortcut. Only present when
+// there is something to undo.
+function updateZoomReset() {
+  const btn = $('btn-zoomreset');
+  if (!btn) return;
+  const off = !!cur.book && !cur.epub && Math.abs((liveZoom || 1) - 1) > 0.01;
+  btn.hidden = !off;
+  if (off) btn.textContent = Math.round(liveZoom * 100) + '%';
 }
 
 async function relayout(keepPage) {
@@ -2553,6 +2778,7 @@ function updateChrome() {
   $('btn-fav').textContent = fav ? '★' : '☆';
   $('btn-fav').title = fav ? 'Remove from favourites (D)' : 'Favourite this book (D)';
   $('btn-full').classList.toggle('on', isFullscreen);
+  updateZoomReset();
 }
 
 /* ============================ epub ============================ */

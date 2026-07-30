@@ -261,7 +261,9 @@ namespace ShepherdReader
                 object patch = Json.TryParse(Encoding.UTF8.GetString(body));
                 if (patch == null) { WriteStatus(ns, 400, "bad json"); return; }
                 if (!library.UpdateBook(qid, patch)) { WriteStatus(ns, 404, "no such book"); return; }
-                library.Save();
+                // Hottest path in the app - a reading position patch every ~700ms. Coalesce
+                // instead of rewriting the entire index each time; Stop() flushes.
+                library.SaveSoon();
                 WriteStatus(ns, 204, "No Content");
                 return;
             }
@@ -269,7 +271,7 @@ namespace ShepherdReader
             if (pathname == "/api/book/opened" && write)
             {
                 library.MarkOpened(qid);
-                library.Save();
+                library.SaveSoon();
                 WriteStatus(ns, 204, "No Content");
                 return;
             }
