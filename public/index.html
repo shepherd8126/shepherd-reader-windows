@@ -110,7 +110,10 @@
        global [hidden] rule would pin it shut -->
   <section id="reader">
     <div id="stage" tabindex="0">
-      <div id="surface"></div>
+      <!-- #surface scrolls; #pages lays out and is what a zoom gesture scales on the
+         compositor; #spacer is absolutely positioned so it can carry the scroll extent
+         during a gesture without reflowing any page -->
+    <div id="surface"><div id="pages"></div><div id="spacer" hidden></div></div>
       <div id="dim"></div>
       <div id="tapzones">
         <div class="tz tz-prev" data-tap="prev"></div>

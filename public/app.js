@@ -104,6 +104,7 @@ const DEFAULTS = {
   mangaDefault: false,
   preloadBefore: 2,
   preloadAfter: 4,
+  scrollFeel: 'heavy',        // heavy | medium | snappy | off — how much weight the glide has
   quality: 'balanced',        // crisp | balanced | light  (Cover's three-way trade)
   brightness: 0,              // 0..0.75 virtual dim
   pageTheme: 'sepia',         // one of PAGE_THEMES
@@ -195,7 +196,9 @@ const cur = {
 };
 
 const $ = (id) => document.getElementById(id);
-const surface = $('surface');
+const surface = $('surface');   // the scroll container
+const pages = $('pages');       // the laid-out content, and what a zoom gesture scales
+const spacer = $('spacer');     // carries scroll extent while #pages is only visually scaled
 const stage = $('stage');
 
 function withTimeout(ms, what, promise) {
@@ -861,22 +864,37 @@ function wireReader() {
         applyEpubVars();
         toast(opt('epubFontSize') + 'px', 900);
       } else {
-        // deltaY is small and continuous during a pinch; exponentiate for even feel
-        setZoom((opt('zoom') || 1) * Math.exp(-e.deltaY * 0.0022), e.clientX, e.clientY);
+        // Compound off liveZoom, NOT opt('zoom'): opt() only catches up 180ms after the
+        // gesture ends, so using it freezes the base and every event aims at the same
+        // target — the gesture moves once and then stalls.
+        // Clamp first: a trackpad pinch reports deltaY of ~1-10 per event, a mouse
+        // ctrl+wheel notch reports 100+. Without a clamp one notch would jump 60%.
+        const d = Math.max(-50, Math.min(50, e.deltaY));
+        setZoom(liveZoom * Math.exp(-d / 180), e.clientX, e.clientY);
       }
       e.preventDefault();
       return;
     }
-    if (e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      surface.scrollLeft += e.deltaY;
+    if (opt('scrollFeel') === 'off' && !e.shiftKey && cur.mode !== 'cont-h') return;
+
+    let dx = e.deltaX, dy = e.deltaY;
+    if (e.deltaMode === 1) { dx *= 16; dy *= 16; }            // some mice report lines, not pixels
+    else if (e.deltaMode === 2) { dx *= surface.clientWidth; dy *= surface.clientHeight; }
+
+    if (e.shiftKey && Math.abs(dy) > Math.abs(dx)) {          // shift: pan sideways
+      smoothBy(dy, 0);
       e.preventDefault();
       return;
     }
-    if (cur.mode !== 'cont-h') return;
-    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;   // genuine horizontal gesture: let it through
-    // if zoom made the page taller than the viewport, vertical scroll belongs to the page
-    if (surface.scrollHeight - surface.clientHeight > 2) return;
-    surface.scrollLeft += (cur.rtl ? -1 : 1) * e.deltaY;
+    // In a horizontal row a vertical two-finger scroll drives the row — unless zoom has made
+    // the page taller than the viewport, in which case the vertical axis belongs to the page.
+    if (cur.mode === 'cont-h' && Math.abs(dy) > Math.abs(dx) &&
+        surface.scrollHeight - surface.clientHeight <= 2) {
+      smoothBy((cur.rtl ? -1 : 1) * dy, 0);
+      e.preventDefault();
+      return;
+    }
+    smoothBy(dx, dy);
     e.preventDefault();
   }, { passive: false });
 
@@ -884,6 +902,7 @@ function wireReader() {
   let pan = null;
   surface.addEventListener('pointerdown', (e) => {
     if (e.button !== 1) return;                  // middle button only
+    smoothStop();
     pan = { x: e.clientX, y: e.clientY, l: surface.scrollLeft, t: surface.scrollTop };
     surface.setPointerCapture(e.pointerId);
     surface.style.cursor = 'grabbing';
@@ -894,7 +913,7 @@ function wireReader() {
     surface.scrollLeft = pan.l - (e.clientX - pan.x);
     surface.scrollTop = pan.t - (e.clientY - pan.y);
   });
-  const endPan = () => { pan = null; surface.style.cursor = ''; };
+  const endPan = () => { if (pan) smoothSync(); pan = null; surface.style.cursor = ''; };
   surface.addEventListener('pointerup', endPan);
   surface.addEventListener('pointercancel', endPan);
 
@@ -907,6 +926,7 @@ function wireReader() {
     gotoPage(Math.round(f * (cur.count - 1)), true);
   };
   track.addEventListener('mousedown', (e) => {
+    smoothStop();                         // dragging the bar must not fight the glide
     seekAt(e.clientX);
     const mv = (ev) => seekAt(ev.clientX);
     const up = () => { window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); };
@@ -926,7 +946,7 @@ async function openBook(id) {
   $('loading').hidden = false;
   $('reader-error').hidden = true;
   $('loading-text').textContent = 'Opening ' + b.title + '…';
-  surface.textContent = '';
+  pages.textContent = '';
   cur.pages = [];
   cur.rtl = b.isMangaSet ? b.isManga : !!S.mangaDefault;
   document.title = b.title + ' — Shepherd Reader';
@@ -992,7 +1012,7 @@ function closeBook() {
   if (cur.source) { cur.source.destroy(); cur.source = null; }
   cur.epub = null;
   cur.pages = [];
-  surface.textContent = '';
+  pages.textContent = '';
   cur.book = null;
   host.keepAwake(false);
   document.body.dataset.view = 'library';
@@ -1021,16 +1041,19 @@ function perScreen() {
 
 async function buildPages() {
   cur.mode = resolveMode();
-  surface.dataset.mode = cur.mode;
-  surface.dataset.rtl = cur.rtl ? '1' : '0';
-  surface.textContent = '';
+  pages.dataset.mode = cur.mode;
+  pages.dataset.rtl = cur.rtl ? '1' : '0';
+  surface.dataset.mode = cur.mode;      // #surface needs it too, for the overflow rules
+  pages.textContent = '';
   cur.pages = [];
 
   const first = await cur.source.natural(0);
   cur.lastNatural = first;      // fallback size for pages whose real dimensions aren't known yet
   const box = fitBase(first);
-  liveZoom = opt('zoom') || 1;
-  surface.style.setProperty('--z', String(liveZoom));
+  liveZoom = committedZoom = opt('zoom') || 1;
+  pages.style.setProperty('--z', String(liveZoom));
+  applyGestureScale(1);
+  baseW = baseH = 0;
   invalidateOffsets();
 
   for (let i = 0; i < cur.count; i++) {
@@ -1045,7 +1068,7 @@ async function buildPages() {
       el.appendChild(n);
     }
     cur.pages.push({ el, state: 'idle', token: cur.token, gen: 0, liveGen: 0, task: null, img: null });
-    if (cur.mode !== 'paged') surface.appendChild(el);
+    if (cur.mode !== 'paged') pages.appendChild(el);
   }
   if (cur.mode === 'paged') renderPagedSlots();
   sweep();
@@ -1142,13 +1165,52 @@ let zoomRect = null;           // surface rect, cached for the duration of a ges
 let zoomRaf = 0;
 let pendingZoom = null;
 
-// One property write, then let CSS resize the pages. Everything expensive — persisting to
-// the server, re-rasterising, updating the badge — is deferred until the gesture stops.
+let committedZoom = 1;         // the zoom actually baked into layout (--z on #pages)
+let baseW = 0, baseH = 0;      // #pages layout size at committedZoom
+
+function measureBase() {
+  baseW = pages.scrollWidth;
+  baseH = pages.scrollHeight;
+}
+
+// During a gesture #pages is only *visually* scaled, so #surface would think the content is
+// still its unscaled size. The spacer is absolutely positioned, so giving it the scaled
+// dimensions restores correct scroll bounds without reflowing a single page.
+function applyGestureScale(k) {
+  if (k === 1) {
+    pages.style.transform = '';
+    pages.style.willChange = '';
+    spacer.hidden = true;
+    return;
+  }
+  pages.style.transform = 'scale(' + k + ')';
+  pages.style.willChange = 'transform';
+  spacer.style.width = Math.ceil(baseW * k) + 'px';
+  spacer.style.height = Math.ceil(baseH * k) + 'px';
+  spacer.hidden = false;
+}
+
+// Fold the gesture's visual scale into real layout. Costs one reflow, paid once.
+function commitZoomLayout() {
+  committedZoom = liveZoom;
+  pages.style.setProperty('--z', String(liveZoom));
+  applyGestureScale(1);
+  measureBase();
+  invalidateOffsets();
+}
+
+// One transform write per frame, then let the compositor do it. Everything expensive —
+// layout, persisting to the server, re-rasterising — is deferred until the gesture stops.
 function setZoom(z, anchorX, anchorY) {
   if (!cur.book || cur.epub) return;
   z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
   if (Math.abs(z - liveZoom) < 0.0004) return;
-  if (!zoomRect) zoomRect = surface.getBoundingClientRect();
+  if (!zoomRect) {
+    zoomRect = surface.getBoundingClientRect();
+    // Kill any momentum first. A glide still lerping toward an old target would keep
+    // writing scrollLeft between zoom frames and drag the anchor along with it.
+    smoothStop();
+  }
   pendingZoom = {
     z,
     ax: anchorX == null ? zoomRect.width / 2 : anchorX - zoomRect.left,
@@ -1158,30 +1220,41 @@ function setZoom(z, anchorX, anchorY) {
   zoomRaf = requestAnimationFrame(commitZoomFrame);
 }
 
-// Runs at most once per frame, no matter how fast the trackpad reports.
+// Runs at most once per frame, no matter how fast the trackpad reports. The only layout-
+// affecting writes are two scroll offsets and the spacer's size — never a page.
 function commitZoomFrame() {
   zoomRaf = 0;
   const p = pendingZoom;
   pendingZoom = null;
   if (!p || !cur.book) return;
+  if (!baseW) measureBase();
   const k = p.z / liveZoom;
   const cx = surface.scrollLeft + p.ax;
   const cy = surface.scrollTop + p.ay;
   liveZoom = p.z;
-  surface.style.setProperty('--z', String(p.z));
+  suppressSweep = true;                 // the scroll writes below are ours, not the user's
+  applyGestureScale(p.z / committedZoom);
+  // Grow the scroll extent BEFORE moving, and force the layout to flush. Without the
+  // flush the browser clamps scrollLeft against the pre-gesture extent, so the anchor
+  // slides toward whichever edge you are near — that is the "zoom leans right" drift.
+  void surface.scrollWidth;
   // keep the point under the pointer fixed
   surface.scrollLeft = cx * k - p.ax;
   surface.scrollTop = cy * k - p.ay;
-  suppressSweep = true;                 // this scroll is ours, not the user's
-  invalidateOffsets();
+  smoothSync();                         // the glide must not fight the anchor
   badgeZoom(p.z);
   clearTimeout(zoomSettle);
-  zoomSettle = setTimeout(settleZoom, 180);
+  zoomSettle = setTimeout(settleZoom, 170);
 }
 
-// Gesture over: persist once, re-rasterise once.
+// Gesture over: fold the transform into layout, persist once, re-rasterise once.
 function settleZoom() {
   zoomRect = null;
+  if (!cur.book) { suppressSweep = false; return; }
+  const fx = surface.scrollLeft, fy = surface.scrollTop;
+  commitZoomLayout();
+  surface.scrollLeft = fx;              // layout now matches what was on screen
+  surface.scrollTop = fy;
   suppressSweep = false;
   setOpt('zoom', liveZoom, true);
   invalidateRasters();
@@ -1211,7 +1284,7 @@ async function relayout(keepPage) {
 
 function renderPagedSlots() {
   invalidateOffsets();
-  surface.textContent = '';
+  pages.textContent = '';
   const n = perScreen();
   const pm = opt('pageMode');
   let start = cur.page;
@@ -1228,15 +1301,70 @@ function renderPagedSlots() {
       blank.className = 'pg blank';
       const b = cur.pages[start] ? cur.pages[start].el.getBoundingClientRect() : null;
       if (b) { blank.style.width = b.width + 'px'; blank.style.height = b.height + 'px'; }
-      surface.appendChild(blank);
+      pages.appendChild(blank);
       continue;
     }
-    surface.appendChild(cur.pages[i].el);
+    pages.appendChild(cur.pages[i].el);
   }
   cur.pagedStart = start;
 }
 
 /* ---- the preload window: load inside it, release outside it ---- */
+
+/* ---- weighted scrolling ----
+ * A raw `scrollLeft += deltaY` per wheel tick lands the view in a new place instantly, which
+ * reads as light and jittery — each tick is a jump. Instead the wheel feeds a target and the
+ * view eases toward it every frame, so momentum carries and settles. Lower factor = heavier.
+ */
+const SCROLL_EASE = { heavy: 0.105, medium: 0.17, snappy: 0.28 };
+const smooth = { x: 0, y: 0, active: false, raf: 0 };
+
+function smoothSync() {
+  smooth.x = surface.scrollLeft;
+  smooth.y = surface.scrollTop;
+}
+
+function smoothStop() {
+  if (smooth.raf) cancelAnimationFrame(smooth.raf);
+  smooth.raf = 0;
+  smooth.active = false;
+  smoothSync();
+}
+
+function smoothBy(dx, dy) {
+  const feel = opt('scrollFeel');
+  if (feel === 'off') {
+    surface.scrollLeft += dx;
+    surface.scrollTop += dy;
+    return;
+  }
+  if (!smooth.active) smoothSync();
+  const maxX = Math.max(0, surface.scrollWidth - surface.clientWidth);
+  const maxY = Math.max(0, surface.scrollHeight - surface.clientHeight);
+  smooth.x = Math.max(0, Math.min(maxX, smooth.x + dx));
+  smooth.y = Math.max(0, Math.min(maxY, smooth.y + dy));
+  if (!smooth.active) {
+    smooth.active = true;
+    smooth.raf = requestAnimationFrame(smoothTick);
+  }
+}
+
+function smoothTick() {
+  const ease = SCROLL_EASE[opt('scrollFeel')] || SCROLL_EASE.heavy;
+  const dx = smooth.x - surface.scrollLeft;
+  const dy = smooth.y - surface.scrollTop;
+  // sub-pixel remainder: land exactly and stop, so we never spin a rAF forever
+  if (Math.abs(dx) < 0.35 && Math.abs(dy) < 0.35) {
+    surface.scrollLeft = smooth.x;
+    surface.scrollTop = smooth.y;
+    smooth.active = false;
+    smooth.raf = 0;
+    return;
+  }
+  surface.scrollLeft += dx * ease;
+  surface.scrollTop += dy * ease;
+  smooth.raf = requestAnimationFrame(smoothTick);
+}
 
 let sweepQueued = false;
 let suppressSweep = false;     // set while zoom is driving scrollLeft/Top itself
@@ -1384,8 +1512,9 @@ function step(dir) {
   const horiz = cur.mode === 'cont-h';
   const amount = (horiz ? surface.clientWidth : surface.clientHeight) * 0.9;
   const sign = (horiz && cur.rtl) ? -dir : dir;
-  if (horiz) surface.scrollLeft += sign * amount;
-  else surface.scrollTop += sign * amount;
+  // through the glide, so a keyed page turn has the same weight as a scrolled one
+  if (horiz) smoothBy(sign * amount, 0);
+  else smoothBy(0, sign * amount);
 }
 
 // In paged mode at fit-width a page is taller than the viewport, so PageDn/Space should walk
@@ -1421,8 +1550,10 @@ function gotoPage(i, hard) {
   } else {
     const el = cur.pages[i] && cur.pages[i].el;
     if (el) {
+      smoothStop();                       // a jump, not a glide: land immediately
       if (cur.mode === 'cont-h') surface.scrollLeft = el.offsetLeft - opt('gap');
       else surface.scrollTop = el.offsetTop - opt('gap');
+      smoothSync();
     }
     sweep();
   }
@@ -1677,7 +1808,7 @@ function setRtl(on) {
     cur.book.isManga = on; cur.book.isMangaSet = true;
     patchBook(cur.book.id, { isManga: on });
   }
-  surface.dataset.rtl = on ? '1' : '0';
+  pages.dataset.rtl = on ? '1' : '0';
   updateChrome();
   updateReadout();
   toast(on ? 'Right-to-left (manga)' : 'Left-to-right');
@@ -1706,9 +1837,9 @@ async function openEpub(book) {
   cur.count = Math.max(1, meta.spine.length);
   cur.toc = (meta.toc || []).map((t) => ({ label: t.label, href: t.href, depth: t.depth, page: hrefToSpine(meta, t.href) }));
   cur.mode = 'cont-v';
-  surface.dataset.mode = 'cont-v';
-  surface.dataset.rtl = '0';
-  surface.textContent = '';
+  pages.dataset.mode = 'cont-v';
+  pages.dataset.rtl = '0';
+  pages.textContent = '';
   cur.pages = [];
   applyEpubVars();
   for (let i = 0; i < cur.count; i++) {
@@ -1718,7 +1849,7 @@ async function openEpub(book) {
     el.style.width = 'min(100%, ' + opt('epubWidth') + 'em)';
     el.style.height = 'auto';
     cur.pages.push({ el, state: 'idle', token: cur.token, gen: 0, liveGen: 0 });
-    surface.appendChild(el);
+    pages.appendChild(el);
   }
   cur.source = {
     count: cur.count,
@@ -2040,6 +2171,9 @@ function openSettings() {
     rowSelect(body, 'Fit', null, S.fitMode, [
       ['width', 'Fit width'], ['height', 'Fit height'], ['page', 'Fit whole page'], ['actual', 'Actual size'],
     ], (v) => { S.fitMode = v; saveSettings(); if (cur.book) relayout(true); });
+    rowSelect(body, 'Scroll feel', 'How much weight the scroll carries as it settles.', S.scrollFeel, [
+      ['heavy', 'Heavy — grounded glide'], ['medium', 'Medium'], ['snappy', 'Snappy'], ['off', 'Off — raw'],
+    ], (v) => { S.scrollFeel = v; saveSettings(); smoothStop(); });
     rowRange(body, 'Zoom', 'Pinch the touchpad, Ctrl+scroll, or +/− and 0 to reset.',
       Math.round((opt('zoom') || 1) * 100), 25, 400, 5,
       (v) => { if (cur.book) setZoom(v / 100, null, null); else { S.zoom = v / 100; saveSettings(); } });
