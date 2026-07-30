@@ -18,13 +18,14 @@ body {
   --fg-dim: #a1a1aa;
   --fg-faint: #6b6b74;
   --line: #33333a;
-  --accent: #7c86d8;
-  --accent-fg: #ffffff;
+  --accent: #FE7E34;
+  --accent-fg: #1f1206;
   --danger: #e5534b;
   --page-bg: #000000;
   --shadow: 0 2px 10px rgba(0,0,0,.45);
-  --tb-h: 34px;
+  --tb-h: 44px;
   --edge: 16px;      /* single inset used on every outer edge, so nothing touches the frame */
+  --side-w: 232px;   /* sidebar width; the collapse animation slides by exactly this */
 
   /* frosted glass. Panels float over content, so a real backdrop blur reads as depth
      rather than as a flat grey box. */
@@ -49,7 +50,7 @@ body {
 body[data-theme="light"] {
   --bg: #f7f6f3; --bg-2: #ffffff; --bg-3: #eceae5;
   --fg: #1c1c1e; --fg-dim: #5f5f68; --fg-faint: #96969e;
-  --line: #dcdad4; --accent: #3f4a8c; --page-bg: #e6e4df;
+  --line: #dcdad4; --accent: #FE7E34; --page-bg: #e6e4df;
   --shadow: 0 2px 10px rgba(0,0,0,.12);
   --glass: rgba(255, 255, 255, .74);
   --glass-hi: rgba(255, 255, 255, .8);
@@ -61,7 +62,7 @@ body[data-theme="light"] {
 body[data-theme="sepia"] {
   --bg: #f3ece0; --bg-2: #fbf6ec; --bg-3: #e6dbc7;
   --fg: #33291c; --fg-dim: #6a5b44; --fg-faint: #9a8a6f;
-  --line: #ddd0b8; --accent: #7d6a3f; --page-bg: #e8dfcc;
+  --line: #ddd0b8; --accent: #FE7E34; --page-bg: #e8dfcc;
   --shadow: 0 2px 10px rgba(90,70,35,.16);
   --glass: rgba(251, 246, 236, .78);
   --glass-hi: rgba(255, 255, 255, .75);
@@ -71,12 +72,12 @@ body[data-theme="sepia"] {
 body[data-theme="dim"] {
   --bg: #232326; --bg-2: #2a2a2e; --bg-3: #33333a;
   --fg: #d6d3cc; --fg-dim: #96969e; --fg-faint: #6b6b74;
-  --line: #3c3c44; --accent: #7c86d8; --page-bg: #1a1a1c;
+  --line: #3c3c44; --accent: #FE7E34; --page-bg: #1a1a1c;
 }
 body[data-theme="black"] {
   --bg: #000000; --bg-2: #0a0a0b; --bg-3: #16161a;
   --fg: #e4e1da; --fg-dim: #8d8d95; --fg-faint: #5c5c64;
-  --line: #232328; --accent: #7c86d8; --page-bg: #000000;
+  --line: #232328; --accent: #FE7E34; --page-bg: #000000;
 }
 
 /* ---------------- page themes ----------------
@@ -99,7 +100,7 @@ body[data-page="custom"]    { --page-filter: none; }
 .pg > canvas, .pg > img { filter: var(--page-filter, none); }
 
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
-input, select { font: inherit; color: inherit; }
+input, select { font: inherit; color: inherit; accent-color: var(--accent); }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 6px; }
@@ -131,18 +132,18 @@ body.maximized .rz { display: none; }
 #tb-icon { width: 16px; height: 16px; flex: none; }
 #tb-title { font-weight: 600; font-size: 12.5px; white-space: nowrap; }
 #tb-sub { color: var(--fg-dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-#tb-tools { display: flex; align-items: center; gap: 1px; padding: 0 4px; }
-#tb-win { display: flex; align-items: stretch; }
+#tb-tools { display: flex; align-items: center; gap: 2px; padding: 0 6px; }
+#tb-win { display: flex; align-items: center; padding: 0 4px 0 0; gap: 2px; }
 
 .tbtn {
-  min-width: 28px; height: 24px; padding: 0 7px; border-radius: 5px;
+  min-width: 30px; height: 28px; padding: 0 9px; border-radius: 6px;
   color: var(--fg-dim); font-size: 12px; display: inline-flex; align-items: center; justify-content: center;
 }
 .tbtn:hover { background: var(--bg-3); color: var(--fg); }
 .tbtn.on { background: var(--accent); color: var(--accent-fg); }
 .tbtn[hidden] { display: none; }
 
-.wbtn { width: 44px; display: grid; place-items: center; }
+.wbtn { width: 40px; height: 30px; border-radius: 6px; display: grid; place-items: center; }
 .wbtn svg { width: 11px; height: 11px; fill: none; stroke: var(--fg-dim); stroke-width: 1.2; }
 .wbtn:hover { background: var(--bg-3); }
 .wbtn:hover svg { stroke: var(--fg); }
@@ -156,9 +157,14 @@ body.maximized .rz { display: none; }
 body[data-view="reader"] #library { display: none; }
 
 #side {
-  width: 216px; flex: none; border-right: 1px solid var(--line);
+  width: var(--side-w, 232px); flex: none; border-right: 1px solid var(--line);
   background: var(--bg-2); display: flex; flex-direction: column; min-height: 0;
+  transition: margin-left .26s cubic-bezier(.2,.7,.3,1);
 }
+/* same mechanism as Shepherd MD: slide out by its own width rather than display:none,
+   so the transition can animate and the grid reflows into the space */
+#side.hidden { margin-left: calc(-1 * var(--side-w, 232px)); pointer-events: none; }
+#side-scrim { position: absolute; inset: 0; z-index: 40; background: transparent; }
 .side-head { padding: var(--edge) var(--edge) 10px; }
 #search {
   width: 100%; height: 28px; padding: 0 9px; border-radius: 6px;
@@ -201,7 +207,39 @@ body[data-view="reader"] #library { display: none; }
 .sel select:focus { border-color: var(--accent); }
 .sel input[type=range] { width: 84px; padding: 0; }
 
+/* segmented view switch */
+.seg { display: inline-flex; background: var(--bg-3); border-radius: 7px; padding: 2px; gap: 2px; }
+.segb { height: 24px; padding: 0 11px; border-radius: 5px; font-size: 11.5px; color: var(--fg-dim); }
+.segb:hover { color: var(--fg); }
+.segb.on { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+
 #grid { flex: 1; overflow-y: auto; overflow-x: hidden; padding: var(--edge); outline: none; min-height: 0; }
+
+/* ---------------- compact list view ---------------- */
+.rows { display: flex; flex-direction: column; gap: 2px; max-width: 1180px; }
+.row-i {
+  display: grid; grid-template-columns: 34px minmax(0, 3fr) minmax(0, 1.35fr) 9ch 6ch 4ch;
+  align-items: center; gap: 12px; padding: 7px 10px; border-radius: 7px;
+  cursor: pointer; font-size: 12.5px;
+}
+.row-i:hover { background: var(--bg-3); }
+.row-i .thumb-s { width: 30px; height: 42px; border-radius: 3px; object-fit: cover; background: var(--bg-3); display: block; }
+.row-i .ti { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-i .au, .row-i .sz, .row-i .pp, .row-i .st {
+  color: var(--fg-faint); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.row-i .sz, .row-i .pp { text-align: right; font-variant-numeric: tabular-nums; }
+.row-i .st { text-align: right; }
+.row-i.missing { opacity: .45; }
+.rows-head {
+  max-width: 1180px;
+  display: grid; grid-template-columns: 34px minmax(0, 3fr) minmax(0, 1.35fr) 9ch 6ch 4ch;
+  gap: 12px; padding: 0 10px 7px; font-size: 10.5px; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--fg-faint); position: sticky; top: 0;
+  background: var(--bg); z-index: 2;
+}
+.rows-head span:nth-child(4), .rows-head span:nth-child(5) { text-align: right; }
+.rows-head span:nth-child(6) { text-align: right; }
 .group-h { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--fg-faint); margin: 10px 2px 8px; }
 .group-h:first-child { margin-top: 0; }
 .tiles { display: grid; gap: 16px 14px; grid-template-columns: repeat(auto-fill, minmax(var(--tile, 164px), 1fr)); }
@@ -234,7 +272,7 @@ body[data-view="reader"] #library { display: none; }
 #reader { display: none; height: 100%; position: relative; }
 body[data-view="reader"] #reader { display: block; }
 
-#stage { position: absolute; inset: 0 0 26px 0; background: var(--page-bg); overflow: hidden; outline: none; }
+#stage { position: absolute; inset: 0 0 32px 0; background: var(--page-bg); overflow: hidden; outline: none; }
 body.pane-open #stage { right: 288px; }
 
 #surface { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: none; }
@@ -322,7 +360,7 @@ body.pane-open #stage { right: 288px; }
 
 /* zoom readout — its own element so a pinch never churns the toast's timers */
 #zoom-badge {
-  position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+  position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%);
   padding: 5px 13px; border-radius: 999px; font-size: 12px; font-variant-numeric: tabular-nums;
   background: var(--glass);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -338,7 +376,7 @@ body.pane-open #stage { right: 288px; }
 
 /* ---------------- history-marker scrollbar ---------------- */
 #scrollbar {
-  position: absolute; left: 0; right: 0; bottom: 0; height: 26px;
+  position: absolute; left: 0; right: 0; bottom: 0; height: 32px;
   display: flex; align-items: center; gap: 12px; padding: 0 var(--edge);
   background: var(--glass);
   -webkit-backdrop-filter: var(--glass-blur);

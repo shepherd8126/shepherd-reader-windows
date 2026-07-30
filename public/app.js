@@ -122,7 +122,52 @@ const DEFAULTS = {
   groupBy: 'none',
   sortBy: 'name',
   sortDesc: false,
+  libView: 'grid',            // grid | list
+  sideOpen: true,
 };
+
+/* Fireproofing: a settings file can be hand-edited, written by an older build, or left over
+ * from a rename. Anything that drives a lookup gets validated against the values this build
+ * actually understands, and falls back rather than silently rendering an empty library. */
+const ENUMS = {
+  theme: ['dark', 'dim', 'black', 'light', 'sepia'],
+  pageMode: ['one', 'two', 'twoCover', 'cont'],
+  contAxis: ['v', 'h'],
+  fitMode: ['width', 'height', 'page', 'actual'],
+  quality: ['crisp', 'balanced', 'light'],
+  scrollFeel: ['heavy', 'medium', 'snappy', 'off'],
+  pageTheme: PAGE_THEMES.map((t) => t.id),
+  showPageNumber: ['on', 'fade', 'off'],
+  footer: ['pages-title-progress', 'pages-progress', 'pages', 'none'],
+  groupBy: ['none', 'folder', 'series', 'author', 'type', 'status'],
+  sortBy: ['name', 'author', 'series', 'added', 'lastRead', 'progress', 'pages', 'size'],
+  libView: ['grid', 'list'],
+};
+
+const NUM_BOUNDS = {
+  zoom: [0.15, 8], gap: [0, 40], preloadBefore: [0, 24], preloadAfter: [0, 48],
+  brightness: [0, 0.9], historyMarkers: [0, 60], epubFontSize: [10, 48],
+  epubLineHeight: [1.1, 2.6], epubWidth: [24, 100], tileSize: [110, 300],
+};
+
+function sanitizeSettings(raw) {
+  const out = Object.assign({}, DEFAULTS);
+  if (!raw || typeof raw !== 'object') return out;
+  for (const k of Object.keys(DEFAULTS)) {
+    if (!(k in raw)) continue;
+    const v = raw[k];
+    if (ENUMS[k]) { if (ENUMS[k].indexOf(v) >= 0) out[k] = v; continue; }
+    if (NUM_BOUNDS[k]) {
+      const n = Number(v);
+      if (Number.isFinite(n)) out[k] = Math.min(NUM_BOUNDS[k][1], Math.max(NUM_BOUNDS[k][0], n));
+      continue;
+    }
+    if (typeof DEFAULTS[k] === 'boolean') { out[k] = !!v; continue; }
+    if (typeof DEFAULTS[k] === 'string' && typeof v === 'string') { out[k] = v; continue; }
+    if (typeof DEFAULTS[k] === 'number' && Number.isFinite(Number(v))) { out[k] = Number(v); }
+  }
+  return out;
+}
 
 let S = Object.assign({}, DEFAULTS);
 let saveTimer = null;
@@ -221,12 +266,14 @@ function toast(msg, ms) {
 
 (async function boot() {
   host.log('info', 'boot: ua=' + navigator.userAgent.replace(/^.*Chrome\/([\d.]+).*$/, 'Chrome/$1'));
-  try { S = Object.assign({}, DEFAULTS, await api.get('/api/settings')); } catch (e) { host.log('warn', 'settings load failed: ' + e); }
+  try { S = sanitizeSettings(await api.get('/api/settings')); } catch (e) { host.log('warn', 'settings load failed: ' + e); }
   applyTheme();
   $('group-by').value = S.groupBy;
   $('sort-by').value = S.sortBy;
   $('tile-size').value = S.tileSize;
   $('sort-dir').textContent = S.sortDesc ? '↓' : '↑';
+  applyLibView();
+  applySidebar();
   applyFooter();
   try {
     await reloadLibrary();
@@ -249,7 +296,28 @@ async function reloadLibrary() {
 
 /* ============================ library view ============================ */
 
+function applySidebar() {
+  $('side').classList.toggle('hidden', !S.sideOpen);
+  $('btn-side').classList.toggle('on', !!S.sideOpen);
+}
+
+function toggleSidebar() {
+  S.sideOpen = !S.sideOpen;
+  saveSettings();
+  applySidebar();
+}
+
+function applyLibView() {
+  document.querySelectorAll('#view-seg .segb').forEach((b) => b.classList.toggle('on', b.dataset.view === S.libView));
+  // the tile-size slider only means something in the cover grid
+  $('tile-wrap').hidden = S.libView !== 'grid';
+}
+
 function wireLibrary() {
+  $('btn-side').onclick = toggleSidebar;
+  document.querySelectorAll('#view-seg .segb').forEach((b) => {
+    b.onclick = () => { S.libView = b.dataset.view; saveSettings(); applyLibView(); renderGrid(); };
+  });
   $('btn-addfolder').onclick = () => host.pickFolder();
   $('btn-addfolder2').onclick = () => host.pickFolder();
   $('btn-openfile').onclick = () => host.pickFile();
@@ -347,18 +415,38 @@ function visibleBooks() {
       (b.series || '').toLowerCase().includes(query) ||
       b.name.toLowerCase().includes(query));
   }
+  return sortBooks(out);
+}
+
+// Every comparator is total and NaN-proof: a book with a missing author, no page count or a
+// NaN progress must still land somewhere deterministic rather than scrambling the order.
+const COLLATE = { numeric: true, sensitivity: 'base' };
+function txt(v) { return typeof v === 'string' ? v : ''; }
+function num(v) { const n = Number(v); return Number.isFinite(n) ? n : -Infinity; }
+
+function sortBooks(list) {
   const dir = S.sortDesc ? -1 : 1;
-  const key = S.sortBy;
-  out.sort((a, b) => {
+  const key = ENUMS.sortBy.indexOf(S.sortBy) >= 0 ? S.sortBy : 'name';
+  const byTitle = (a, b) => txt(a.title).localeCompare(txt(b.title), undefined, COLLATE);
+  list.sort((a, b) => {
     let r = 0;
-    if (key === 'name') r = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
-    else if (key === 'size') r = a.size - b.size;
-    else if (key === 'progress') r = a.progress - b.progress;
-    else r = (a[key] || 0) - (b[key] || 0);
-    if (r === 0) r = a.title.localeCompare(b.title, undefined, { numeric: true });
+    switch (key) {
+      case 'name': r = byTitle(a, b); break;
+      case 'author': r = txt(a.author).localeCompare(txt(b.author), undefined, COLLATE); break;
+      case 'series':
+        r = txt(a.series).localeCompare(txt(b.series), undefined, COLLATE);
+        if (r === 0) r = num(a.seriesIndex) - num(b.seriesIndex);
+        break;
+      case 'progress': r = num(a.progress) - num(b.progress); break;
+      case 'pages': r = num(a.pages) - num(b.pages); break;
+      case 'size': r = num(a.size) - num(b.size); break;
+      default: r = num(a[key]) - num(b[key]);
+    }
+    if (r === 0) r = byTitle(a, b);
+    if (r === 0) r = txt(a.id).localeCompare(txt(b.id));   // final tiebreak: never unstable
     return r * dir;
   });
-  return out;
+  return list;
 }
 
 function groupKey(b) {
@@ -383,8 +471,11 @@ function renderGrid() {
   grid.textContent = '';
   if (!books.length) return;
 
+  const block = S.libView === 'list' ? rowList : tileGrid;
+  if (S.libView === 'list') grid.appendChild(rowsHead());
+
   if (S.groupBy === 'none') {
-    grid.appendChild(tileGrid(books));
+    grid.appendChild(block(books));
   } else {
     const groups = new Map();
     for (const b of books) {
@@ -397,10 +488,71 @@ function renderGrid() {
       const h = document.createElement('div');
       h.className = 'group-h';
       h.textContent = n + '  ·  ' + groups.get(n).length;
-      grid.append(h, tileGrid(groups.get(n)));
+      grid.append(h, block(groups.get(n)));
     }
   }
   observeCovers();
+}
+
+function rowsHead() {
+  const h = document.createElement('div');
+  h.className = 'rows-head';
+  for (const t of ['', 'Title', 'Author', 'Size', 'Pages', '']) {
+    const s = document.createElement('span');
+    s.textContent = t;
+    h.appendChild(s);
+  }
+  return h;
+}
+
+function rowList(books) {
+  const wrap = document.createElement('div');
+  wrap.className = 'rows';
+  for (const b of books) wrap.appendChild(rowItem(b));
+  return wrap;
+}
+
+const STATUS_MARK = ['', '●', '✓'];   // unread / reading / finished
+
+function rowItem(b) {
+  const el = document.createElement('div');
+  el.className = 'row-i' + (b.missing ? ' missing' : '');
+  el.dataset.id = b.id;
+  el.title = b.path;
+
+  const art = document.createElement('div');
+  art.className = 'art';                 // observeCovers() looks for .art
+  const img = document.createElement('img');
+  img.className = 'thumb-s';
+  img.alt = '';
+  art.appendChild(img);
+
+  const ti = document.createElement('div');
+  ti.className = 'ti';
+  ti.textContent = b.series && b.seriesIndex >= 0 ? b.title : b.title;
+
+  const au = document.createElement('div');
+  au.className = 'au';
+  au.textContent = b.author || (b.missing ? 'file missing' : '');
+
+  const sz = document.createElement('div');
+  sz.className = 'sz';
+  sz.textContent = fmtSize(b.size);
+
+  const pp = document.createElement('div');
+  pp.className = 'pp';
+  pp.textContent = b.pages > 0 ? String(b.pages) : '';
+
+  const st = document.createElement('div');
+  st.className = 'st';
+  st.textContent = STATUS_MARK[b.status] || '';
+  st.title = ['Unread', 'Currently reading', 'Finished'][b.status] || '';
+  if (b.status === 1) st.style.color = 'var(--accent)';
+
+  el.append(art, ti, au, sz, pp, st);
+  el.onclick = () => { if (b.missing) toast('That file is no longer at ' + b.path); else openBook(b.id); };
+  el.oncontextmenu = (e) => { e.preventDefault(); bookMenu(b); };
+  return el;
 }
 
 function tileGrid(books) {
@@ -477,7 +629,7 @@ function observeCovers() {
       queueCover(en.target);
     }
   }, { root: $('grid'), rootMargin: '400px' });
-  document.querySelectorAll('.tile').forEach((t) => coverObserver.observe(t));
+  document.querySelectorAll('.tile, .row-i').forEach((t) => coverObserver.observe(t));
 }
 
 function queueCover(tileEl) {
@@ -497,9 +649,13 @@ async function loadCover(tileEl) {
   const b = byId.get(tileEl.dataset.id);
   if (!b || b.missing) return;
   const art = tileEl.querySelector('.art');
-  if (!art || art.querySelector('img')) return;
+  if (!art) return;
+  // list rows ship an empty <img> placeholder; grid tiles get one inserted on load
+  const slot = art.querySelector('img.thumb-s');
+  if (slot ? slot.getAttribute('src') : art.querySelector('img')) return;
 
   const show = (src) => {
+    if (slot) { slot.src = src; return; }
     const img = new Image();
     img.decoding = 'async';
     img.onload = () => { art.querySelector('.ph')?.remove(); art.insertBefore(img, art.firstChild); };
@@ -880,6 +1036,7 @@ function wireReader() {
     let dx = e.deltaX, dy = e.deltaY;
     if (e.deltaMode === 1) { dx *= 16; dy *= 16; }            // some mice report lines, not pixels
     else if (e.deltaMode === 2) { dx *= surface.clientWidth; dy *= surface.clientHeight; }
+    dx *= SCROLL_GAIN; dy *= SCROLL_GAIN;
 
     if (e.shiftKey && Math.abs(dy) > Math.abs(dx)) {          // shift: pan sideways
       smoothBy(dy, 0);
@@ -1247,17 +1404,81 @@ function commitZoomFrame() {
   zoomSettle = setTimeout(settleZoom, 170);
 }
 
-// Gesture over: fold the transform into layout, persist once, re-rasterise once.
+/* Anchor on content, not on a scroll number. Folding the transform into real layout rounds
+ * every page box independently, so the total content size shifts by a few pixels and a raw
+ * scrollLeft no longer points at the same place. Remembering "page N, 43% across, 12% down"
+ * survives that exactly. */
+function captureAnchor() {
+  const n = liveCount();
+  if (!n) return null;
+  // Mid-gesture #pages carries a transform, so scrollLeft/Top are in SCALED space while
+  // offsetLeft/offsetWidth stay in unscaled layout space. Everything below is converted to
+  // scaled space first — mixing the two is what threw the view thousands of pixels on settle.
+  const g = committedZoom ? liveZoom / committedZoom : 1;
+  const horiz = cur.mode === 'cont-h';
+  const cxv = surface.scrollLeft + surface.clientWidth / 2;
+  const cyv = surface.scrollTop + surface.clientHeight / 2;
+  const target = horiz ? cxv : cyv;
+
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < n; i++) {
+    const el = cur.pages[i].el;
+    const a = (horiz ? el.offsetLeft : el.offsetTop) * g;
+    const s = (horiz ? el.offsetWidth : el.offsetHeight) * g;
+    const d = Math.abs(a + s / 2 - target);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  const el = cur.pages[best].el;
+  const w = (el.offsetWidth || 1) * g, h = (el.offsetHeight || 1) * g;
+  return {
+    i: best,
+    fx: (cxv - el.offsetLeft * g) / w,
+    fy: (cyv - el.offsetTop * g) / h,
+  };
+}
+
+function restoreAnchor(a) {
+  if (!a) return;
+  const el = cur.pages[a.i] && cur.pages[a.i].el;
+  if (!el) return;
+  // by now the transform is cleared, so layout space IS visual space
+  const w = el.offsetWidth || 1, h = el.offsetHeight || 1;
+  const maxX = Math.max(0, surface.scrollWidth - surface.clientWidth);
+  const maxY = Math.max(0, surface.scrollHeight - surface.clientHeight);
+  surface.scrollLeft = Math.max(0, Math.min(maxX, el.offsetLeft + a.fx * w - surface.clientWidth / 2));
+  surface.scrollTop = Math.max(0, Math.min(maxY, el.offsetTop + a.fy * h - surface.clientHeight / 2));
+}
+
+// Re-rasterise at the new scale WITHOUT unloading first. render() swaps the canvas only once
+// the new one is ready, so the page never blinks back to a placeholder — dropping the bitmaps
+// up front is what made the screen flash on pinch release.
+function rerenderInPlace() {
+  const n = liveCount();
+  for (let i = 0; i < n; i++) {
+    const slot = cur.pages[i];
+    if (!slot || slot.state !== 'ready') continue;
+    slot.state = 'idle';                 // eligible for reload, but its canvas stays on screen
+  }
+  sweep();
+}
+
+// Gesture over: fold the transform into layout, persist once, re-rasterise once — and hold
+// position exactly while doing it.
 function settleZoom() {
   zoomRect = null;
   if (!cur.book) { suppressSweep = false; return; }
-  const fx = surface.scrollLeft, fy = surface.scrollTop;
-  commitZoomLayout();
-  surface.scrollLeft = fx;              // layout now matches what was on screen
-  surface.scrollTop = fy;
+  const anchor = captureAnchor();
+  committedZoom = liveZoom;
+  pages.style.setProperty('--z', String(liveZoom));
+  applyGestureScale(1);
+  void surface.scrollWidth;             // flush the new layout before measuring or scrolling
+  measureBase();
+  invalidateOffsets();
+  restoreAnchor(anchor);
+  smoothSync();
   suppressSweep = false;
   setOpt('zoom', liveZoom, true);
-  invalidateRasters();
+  rerenderInPlace();
 }
 
 function nudgeZoom(factor) { setZoom(liveZoom * factor, null, null); }
@@ -1316,7 +1537,12 @@ function renderPagedSlots() {
  * reads as light and jittery — each tick is a jump. Instead the wheel feeds a target and the
  * view eases toward it every frame, so momentum carries and settles. Lower factor = heavier.
  */
-const SCROLL_EASE = { heavy: 0.105, medium: 0.17, snappy: 0.28 };
+// Retuned lighter: 0.105 was so damped that covering ground took real effort. These still
+// glide and settle, but reach the target in a handful of frames rather than dozens.
+const SCROLL_EASE = { heavy: 0.17, medium: 0.26, snappy: 0.40 };
+// Distance multiplier per wheel tick. A trackpad reports small deltas, and mapping them 1:1
+// meant a lot of finger travel for very little page.
+const SCROLL_GAIN = 1.7;
 const smooth = { x: 0, y: 0, active: false, raf: 0 };
 
 function smoothSync() {
@@ -1940,6 +2166,8 @@ function wireKeys() {
     const tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (!$('modal').hidden) { if (e.key === 'Escape') closeModal(); return; }
+
+    if ((e.key === 'b' || e.key === 'B') && (e.ctrlKey || e.metaKey)) { e.preventDefault(); toggleSidebar(); return; }
 
     if (document.body.dataset.view === 'library') {
       if (e.key === '/' || (e.key === 'f' && e.ctrlKey)) { e.preventDefault(); $('search').focus(); }

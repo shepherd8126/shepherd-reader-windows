@@ -330,7 +330,7 @@ namespace ShepherdReader
                         Rectangle r = new Rectangle(x, y, w, h);
                         if (w >= 400 && h >= 300 && Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(r)))
                         {
-                            Bounds = r;
+                            Bounds = ClampToWorkArea(r);
                             if (max) WindowState = FormWindowState.Maximized;
                             applied = true;
                         }
@@ -344,6 +344,22 @@ namespace ShepherdReader
                 int w = (int)(wa.Width * 0.88), h = (int)(wa.Height * 0.88);
                 Bounds = new Rectangle(wa.X + (wa.Width - w) / 2, wa.Y + (wa.Height - h) / 2, w, h);
             }
+        }
+
+        // A borderless window restored from a stale saved rect can hang below the work area and
+        // sit under the taskbar. Keep it inside the working area of whichever screen it lands on.
+        static Rectangle ClampToWorkArea(Rectangle r)
+        {
+            try
+            {
+                Rectangle wa = Screen.FromRectangle(r).WorkingArea;
+                int w = Math.Min(r.Width, wa.Width);
+                int h = Math.Min(r.Height, wa.Height);
+                int x = Math.Max(wa.Left, Math.Min(r.X, wa.Right - w));
+                int y = Math.Max(wa.Top, Math.Min(r.Y, wa.Bottom - h));
+                return new Rectangle(x, y, w, h);
+            }
+            catch { return r; }
         }
 
         void SaveBounds()
