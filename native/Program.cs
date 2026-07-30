@@ -435,11 +435,9 @@ namespace ShepherdReader
                 if (c == "update") { DownloadAndRunUpdate(); return; }
                 if (c == "fullscreen")
                 {
-                    BeginInvoke((Action)(() =>
-                    {
-                        WindowState = (WindowState == FormWindowState.Maximized) ? FormWindowState.Normal : FormWindowState.Maximized;
-                        NotifyWinState();
-                    }));
+                    Match on2 = Regex.Match(json, "\"on\"\\s*:\\s*(true|false)");
+                    bool want = on2.Success ? on2.Groups[1].Value == "true" : !isFullscreen;
+                    BeginInvoke((Action)(() => SetFullscreen(want)));
                     return;
                 }
                 if (c == "keepAwake")
@@ -507,6 +505,43 @@ namespace ShepherdReader
                     File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "\t" +
                         (level ?? "info") + "\t" + (text ?? "") + Environment.NewLine);
                 }
+            }
+            catch { }
+        }
+
+        /* Real fullscreen, not a maximise. Maximising still leaves the taskbar and stops at the
+         * work area; fullscreen reading should own the whole monitor. The window is already
+         * borderless (the caption is stripped in WM_NCCALCSIZE), so this is just a matter of
+         * covering the monitor bounds and telling the page to drop its chrome. */
+        bool isFullscreen = false;
+        Rectangle preFullscreen = Rectangle.Empty;
+        FormWindowState preFullscreenState = FormWindowState.Normal;
+
+        void SetFullscreen(bool on)
+        {
+            if (on == isFullscreen) return;
+            try
+            {
+                if (on)
+                {
+                    preFullscreenState = WindowState;
+                    preFullscreen = (WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds;
+                    // WM_GETMINMAXINFO pins a maximised window to the work area, so go Normal
+                    // and set the monitor's full bounds explicitly.
+                    if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
+                    Bounds = Screen.FromControl(this).Bounds;
+                    TopMost = true;
+                }
+                else
+                {
+                    TopMost = false;
+                    if (preFullscreen != Rectangle.Empty) Bounds = ClampToWorkArea(preFullscreen);
+                    if (preFullscreenState == FormWindowState.Maximized) WindowState = FormWindowState.Maximized;
+                }
+                isFullscreen = on;
+                if (web != null && web.CoreWebView2 != null)
+                    web.CoreWebView2.ExecuteScriptAsync("window.__fullscreen && window.__fullscreen(" + (on ? "true" : "false") + ")");
+                NotifyWinState();
             }
             catch { }
         }

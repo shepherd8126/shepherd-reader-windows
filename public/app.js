@@ -49,6 +49,20 @@ document.querySelectorAll('.rz').forEach((el) => {
 });
 window.__winState = (s) => document.body.classList.toggle('maximized', s === 'max');
 
+/* Fullscreen. The host owns the window side (monitor bounds, topmost); the page drops its
+ * chrome so nothing but the book is on screen. Esc and F11 both leave. */
+let isFullscreen = false;
+window.__fullscreen = (on) => {
+  isFullscreen = !!on;
+  document.body.classList.toggle('fullscreen', isFullscreen);
+  if (typeof updateChrome === 'function' && cur && cur.book) updateChrome();
+  // the stage changed size, so page boxes and the offset cache are both stale
+  if (cur && cur.book) { requestAnimationFrame(() => { resizeBoxes(); invalidateOffsets(); sweep(); }); }
+};
+function toggleFullscreen(on) {
+  host.send({ cmd: 'fullscreen', on: on === undefined ? !isFullscreen : !!on });
+}
+
 function syncNativeTheme() {
   const cs = getComputedStyle(document.body);
   const parse = (v) => {
@@ -124,6 +138,7 @@ const DEFAULTS = {
   sortDesc: false,
   libView: 'grid',            // grid | list
   sideOpen: true,
+  homeOn: true,
 };
 
 /* Fireproofing: a settings file can be hand-edited, written by an older build, or left over
@@ -177,21 +192,36 @@ function saveSettings() {
   saveTimer = setTimeout(() => api.post('/api/settings', S).catch(() => {}), 250);
 }
 
-// Global setting, overridable per book — Comics++'s two-tier model. A per-book value only
-// exists once the user changes something while that book is open.
+/* Two-tier settings, but ONLY for keys where a per-book value is genuinely what the user
+ * means. Everything else is global.
+ *
+ * This used to apply to every key, and the toolbar toggles (F, P, N, the axis button, zoom)
+ * wrote per-book. So the first time you pressed F on a book, that book latched a fit mode
+ * forever and the Fit control in Settings silently stopped doing anything for it — which is
+ * why "the fitting modes aren't working" and "page modes don't change". A setting you reach
+ * through a global panel has to BE global.
+ *
+ * isManga stays per-book on purpose: it is a statement about the book, not a preference, and
+ * Cover models it the same way (with IsMangaSet recording that the user chose deliberately).
+ */
+const PER_BOOK_KEYS = new Set(['isManga']);
+
 function opt(key) {
-  if (cur.book && cur.book.settings && cur.book.settings[key] !== undefined) return cur.book.settings[key];
+  if (PER_BOOK_KEYS.has(key) && cur.book && cur.book.settings && cur.book.settings[key] !== undefined) {
+    return cur.book.settings[key];
+  }
   return S[key];
 }
-function setOpt(key, val, perBook) {
-  if (perBook && cur.book) {
+
+function setOpt(key, val) {
+  if (PER_BOOK_KEYS.has(key) && cur.book) {
     cur.book.settings = cur.book.settings || {};
     cur.book.settings[key] = val;
     patchBook(cur.book.id, { settings: { [key]: val } });
-  } else {
-    S[key] = val;
-    saveSettings();
+    return;
   }
+  S[key] = val;
+  saveSettings();
 }
 
 function applyTheme() {
@@ -282,16 +312,58 @@ function toast(msg, ms) {
   wireLibrary();
   wireReader();
   wireKeys();
+
+  // The progress patch is debounced 700ms, so closing the window straight from the reader threw
+  // away the last few seconds of reading. keepalive lets the request outlive the page.
+  window.addEventListener('pagehide', flushProgress);
+  window.addEventListener('beforeunload', flushProgress);
+
   if (lib.initialId) openBook(lib.initialId);
 })();
+
+function flushProgress() {
+  if (!cur.book) return;
+  clearTimeout(progTimer);
+  const b = cur.book;
+  try {
+    fetch('/api/book?id=' + encodeURIComponent(b.id), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currentPage: cur.page, scrollX: getSX(), scrollY: surface.scrollTop,
+        progress: readProgress(), lastRead: Date.now(),
+      }),
+      keepalive: true,
+    });
+  } catch (_) {}
+}
 
 async function reloadLibrary() {
   lib = await api.get('/api/library');
   byId.clear();
   for (const b of lib.books) byId.set(b.id, b);
+  migrateStaleOverrides();
   renderRoots();
   renderCounts();
   renderGrid();
+}
+
+// Earlier builds latched pageMode/fitMode/contAxis/zoom/pageTheme per book the moment you
+// touched a toolbar toggle. Those keys are global now, so any stored copy is dead weight that
+// would only confuse a future reader of the data. Strip them once, quietly.
+function migrateStaleOverrides() {
+  let cleaned = 0;
+  for (const b of lib.books) {
+    if (!b.settings) continue;
+    const stale = Object.keys(b.settings).filter((k) => !PER_BOOK_KEYS.has(k));
+    if (!stale.length) continue;
+    const patch = {};
+    for (const k of stale) { delete b.settings[k]; patch[k] = null; }   // null deletes server-side
+    if (!Object.keys(b.settings).length) b.settings = null;
+    patchBook(b.id, { settings: patch });
+    cleaned++;
+  }
+  if (cleaned) host.log('info', 'cleared stale per-book setting overrides on ' + cleaned + ' book(s)');
 }
 
 /* ============================ library view ============================ */
@@ -315,6 +387,12 @@ function applyLibView() {
 
 function wireLibrary() {
   $('btn-side').onclick = toggleSidebar;
+  $('home-lib').onclick = () => { $('grid').scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+  $('home-favall').onclick = () => {
+    filter = 'favorite'; activeRoot = null;
+    document.querySelectorAll('.nav-item').forEach((x) => x.classList.toggle('active', x.dataset.filter === 'favorite'));
+    renderRoots(); renderGrid(); $('scroller').scrollTop = 0;
+  };
   document.querySelectorAll('#view-seg .segb').forEach((b) => {
     b.onclick = () => { S.libView = b.dataset.view; saveSettings(); applyLibView(); renderGrid(); };
   });
@@ -393,7 +471,9 @@ function renderRoots() {
 }
 
 function renderCounts() {
-  const bs = lib.books;
+  // count the same population the grid renders, or the numbers contradict the view
+  const bs = lib.books.filter((b) => !b.hidden &&
+    (!activeRoot || underRoot(b, activeRoot)));
   $('cnt-all').textContent = bs.length || '';
   $('cnt-reading').textContent = bs.filter((b) => b.status === 1).length || '';
   $('cnt-unread').textContent = bs.filter((b) => b.status === 0).length || '';
@@ -401,9 +481,17 @@ function renderCounts() {
   $('cnt-favorite').textContent = bs.filter((b) => b.favorite).length || '';
 }
 
+// Prefix matching alone made "…\Books" also match "…\Books Archive"; the separator is required.
+function underRoot(b, root) {
+  if (!root) return true;
+  const p = (b.path || '').toLowerCase();
+  const r = root.toLowerCase().replace(/\\+$/, '');
+  return p === r || p.startsWith(r + '\\');
+}
+
 function visibleBooks() {
   let out = lib.books.filter((b) => !b.hidden);
-  if (activeRoot) out = out.filter((b) => b.path.toLowerCase().startsWith(activeRoot.toLowerCase()));
+  if (activeRoot) out = out.filter((b) => underRoot(b, activeRoot));
   if (filter === 'reading') out = out.filter((b) => b.status === 1);
   else if (filter === 'unread') out = out.filter((b) => b.status === 0);
   else if (filter === 'finished') out = out.filter((b) => b.status === 2);
@@ -461,6 +549,7 @@ function groupKey(b) {
 }
 
 function renderGrid() {
+  renderHome();
   const grid = $('grid');
   const books = visibleBooks();
   grid.style.setProperty('--tile', S.tileSize + 'px');
@@ -492,6 +581,129 @@ function renderGrid() {
     }
   }
   observeCovers();
+}
+
+/* ---------------- home sections ----------------
+ * Continue reading (with the most recent book given real presence) and Favourites, above the
+ * full library. Only shown on the default browse — the moment you search, pick a filter, pick a
+ * folder or switch to list view you are looking for something specific and the shortcuts are
+ * just noise in the way.
+ */
+function homeVisible() {
+  return !query && filter === 'all' && !activeRoot && S.libView === 'grid' && S.homeOn !== false;
+}
+
+function recentBooks(limit) {
+  return lib.books
+    .filter((b) => !b.hidden && !b.missing && b.lastRead > 0 && b.status !== 2)
+    .sort((a, b) => b.lastRead - a.lastRead)
+    .slice(0, limit);
+}
+
+function favouriteBooks(limit) {
+  return lib.books
+    .filter((b) => !b.hidden && b.favorite)
+    .sort((a, b) => (b.lastRead || b.added) - (a.lastRead || a.added))
+    .slice(0, limit);
+}
+
+function renderHome() {
+  const home = $('home');
+  const show = homeVisible();
+  home.hidden = !show;
+  if (!show) return;
+
+  const recent = recentBooks(7);
+  const favs = favouriteBooks(9);
+  const heroBox = $('home-hero');
+  const miniBox = $('home-recent');
+  const favBox = $('home-fav');
+  heroBox.textContent = ''; miniBox.textContent = ''; favBox.textContent = '';
+
+  if (recent.length) {
+    heroBox.appendChild(heroCard(recent[0]));
+    for (const b of recent.slice(1)) miniBox.appendChild(miniCard(b));
+  } else {
+    const e = document.createElement('div');
+    e.id = 'home-empty';
+    e.textContent = 'Open a book and it will wait for you here.';
+    heroBox.appendChild(e);
+  }
+
+  if (favs.length) {
+    for (const b of favs) favBox.appendChild(miniCard(b));
+  } else {
+    const e = document.createElement('div');
+    e.id = 'home-empty';
+    e.textContent = 'Tap the star on any cover to keep it here.';
+    favBox.appendChild(e);
+  }
+}
+
+// The hero keeps the .tile contract (dataset.id + a .art child) so the cover observer feeds it.
+function heroCard(b) {
+  const el = document.createElement('div');
+  el.className = 'hero tile';
+  el.dataset.id = b.id;
+  el.title = b.path;
+
+  const art = document.createElement('div');
+  art.className = 'art';
+  if (b.color) art.style.background = b.color;
+  const ph = document.createElement('div');
+  ph.className = 'ph';
+  ph.textContent = b.title;
+  art.appendChild(ph);
+
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const t = document.createElement('div');
+  t.className = 't';
+  t.textContent = b.title;
+  const a = document.createElement('div');
+  a.className = 'a';
+  const pct = Number.isFinite(b.progress) ? Math.round(b.progress * 100) : 0;
+  a.textContent = [b.author, pct > 0 ? pct + '% read' : null].filter(Boolean).join(' · ');
+  meta.append(t, a);
+
+  const go = document.createElement('button');
+  go.className = 'resume';
+  go.textContent = pct > 0 ? 'Resume reading' : 'Start reading';
+  go.onclick = (e) => { e.stopPropagation(); openBook(b.id); };
+  meta.appendChild(go);
+
+  el.append(art, meta, progressRow(b));
+  el.onclick = () => openBook(b.id);
+  el.oncontextmenu = (e) => { e.preventDefault(); bookMenu(b); };
+  return el;
+}
+
+function miniCard(b) {
+  const el = document.createElement('div');
+  el.className = 'tile mini';
+  el.dataset.id = b.id;
+  el.title = b.title + (b.author ? ' — ' + b.author : '');
+
+  const art = document.createElement('div');
+  art.className = 'art';
+  if (b.color) art.style.background = b.color;
+  const ph = document.createElement('div');
+  ph.className = 'ph';
+  ph.textContent = b.title;
+  art.appendChild(ph);
+
+  const fav = document.createElement('button');
+  fav.className = 'fav-btn' + (b.favorite ? ' on' : '');
+  fav.textContent = b.favorite ? '★' : '☆';
+  fav.title = b.favorite ? 'Remove from favourites' : 'Add to favourites';
+  fav.onclick = (e) => { e.stopPropagation(); toggleFavourite(b, fav); };
+  art.appendChild(fav);
+
+  el.appendChild(art);
+  el.appendChild(progressRow(b));
+  el.onclick = () => openBook(b.id);
+  el.oncontextmenu = (e) => { e.preventDefault(); bookMenu(b); };
+  return el;
 }
 
 function rowsHead() {
@@ -581,33 +793,36 @@ function tile(b) {
   badge.textContent = b.type;
   art.appendChild(badge);
 
-  if (b.favorite) {
-    const f = document.createElement('span');
-    f.className = 'fav'; f.textContent = '★';
-    art.appendChild(f);
-  }
-  if (b.progress > 0 && b.status !== 2) {
-    const bar = document.createElement('div');
-    bar.className = 'bar';
-    const i = document.createElement('i');
-    i.style.width = Math.max(2, Math.round(b.progress * 100)) + '%';
-    bar.appendChild(i);
-    art.appendChild(bar);
-  }
+  // A real favourite control. Previously the star only APPEARED once a book was already a
+  // favourite, and the only way to set one was a right-click into a modal — so there was no
+  // discoverable way to do it at all.
+  const fav = document.createElement('button');
+  fav.className = 'fav-btn' + (b.favorite ? ' on' : '');
+  fav.type = 'button';
+  fav.textContent = b.favorite ? '★' : '☆';
+  fav.title = b.favorite ? 'Remove from favourites' : 'Add to favourites';
+  fav.setAttribute('aria-pressed', b.favorite ? 'true' : 'false');
+  fav.onclick = (e) => { e.stopPropagation(); toggleFavourite(b, fav); };
+  art.appendChild(fav);
+
   if (b.status === 2) {
     const d = document.createElement('div');
     d.className = 'done'; d.textContent = '✓';
+    d.title = 'Finished';
     art.appendChild(d);
   }
 
   const t = document.createElement('div');
   t.className = 't';
-  t.textContent = b.series && b.seriesIndex >= 0 ? b.title : b.title;
+  t.textContent = b.title;
   const a = document.createElement('div');
   a.className = 'a';
   a.textContent = b.author || (b.missing ? 'file missing' : '');
 
   el.append(art, t, a);
+
+  // progress lives BELOW the tile now, not as a strip over the artwork
+  el.appendChild(progressRow(b));
   el.onclick = () => { if (b.missing) toast('That file is no longer at ' + b.path); else openBook(b.id); };
   el.oncontextmenu = (e) => { e.preventDefault(); bookMenu(b); };
   return el;
@@ -628,7 +843,7 @@ function observeCovers() {
       coverObserver.unobserve(en.target);
       queueCover(en.target);
     }
-  }, { root: $('grid'), rootMargin: '400px' });
+  }, { root: $('scroller'), rootMargin: '500px' });
   document.querySelectorAll('.tile, .row-i').forEach((t) => coverObserver.observe(t));
 }
 
@@ -764,6 +979,40 @@ function patchBook(id, patch) {
   return api.post('/api/book?id=' + encodeURIComponent(id), patch).catch(() => {});
 }
 
+function toggleFavourite(b, btn) {
+  b.favorite = !b.favorite;
+  patchBook(b.id, { favorite: b.favorite });
+  if (btn) {
+    btn.classList.toggle('on', b.favorite);
+    btn.textContent = b.favorite ? '★' : '☆';
+    btn.title = b.favorite ? 'Remove from favourites' : 'Add to favourites';
+    btn.setAttribute('aria-pressed', b.favorite ? 'true' : 'false');
+  }
+  renderCounts();
+  if (filter === 'favorite' || homeVisible()) renderGrid();
+  toast(b.favorite ? 'Added to favourites' : 'Removed from favourites', 1400);
+}
+
+// A slim progress row under the cover: shows how far in you are, or that it is finished.
+function progressRow(b) {
+  const row = document.createElement('div');
+  row.className = 'prog';
+  const track = document.createElement('div');
+  track.className = 'prog-t';
+  const fill = document.createElement('i');
+  const pct = Number.isFinite(b.progress) ? Math.max(0, Math.min(1, b.progress)) : 0;
+  fill.style.width = (b.status === 2 ? 100 : Math.round(pct * 100)) + '%';
+  if (b.status === 2) fill.classList.add('done');
+  track.appendChild(fill);
+  const label = document.createElement('span');
+  label.className = 'prog-l';
+  if (b.status === 2) label.textContent = 'Finished';
+  else if (pct > 0) label.textContent = Math.round(pct * 100) + '%';
+  else label.textContent = b.pages > 0 ? b.pages + ' pages' : '';
+  row.append(track, label);
+  return row;
+}
+
 function sec(text) { const d = document.createElement('div'); d.className = 'sec'; d.textContent = text; return d; }
 function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 function fmtSize(n) {
@@ -839,6 +1088,15 @@ class PdfSource {
     el.querySelector('canvas')?.remove();
     el.insertBefore(cv, el.firstChild);
     el.style.setProperty('--scale-factor', String(scale));
+    // A PDF may mix page sizes (a landscape map inside a portrait book). Every placeholder was
+    // sized from page 0, so odd pages rendered squashed. Correct this page's own base box.
+    const trueBase = fitBase({ w: vp1.width, h: vp1.height });
+    if (Math.abs(trueBase.w - (+el.style.getPropertyValue('--w0') || 0)) > 1 ||
+        Math.abs(trueBase.h - (+el.style.getPropertyValue('--h0') || 0)) > 1) {
+      setPageBase(el, trueBase);
+      invalidateOffsets();
+      scheduleMeasure();
+    }
     await this.textLayer(el, page, vp);
   }
 
@@ -964,6 +1222,8 @@ function qualityBudget() {
 
 function wireReader() {
   $('btn-back').onclick = closeBook;
+  $('btn-fav').onclick = () => { if (cur.book) { toggleFavourite(cur.book, null); updateChrome(); } };
+  $('btn-full').onclick = toggleFullscreen;
   $('btn-toc').onclick = togglePane;
   $('toc-close').onclick = togglePane;
   $('btn-bookmark').onclick = toggleBookmark;
@@ -971,7 +1231,7 @@ function wireReader() {
   $('btn-pagemode').onclick = cyclePageMode;
   $('btn-fitmode').onclick = cycleFitMode;
   $('btn-axis').onclick = () => {
-    setOpt('contAxis', opt('contAxis') === 'v' ? 'h' : 'v', true);
+    setOpt('contAxis', opt('contAxis') === 'v' ? 'h' : 'v');
     relayout(true);
     updateChrome();
   };
@@ -1016,7 +1276,7 @@ function wireReader() {
       if (cur.epub) {
         // text reflows rather than scaling: step the font instead
         const dir = e.deltaY < 0 ? 1 : -1;
-        setOpt('epubFontSize', Math.min(40, Math.max(11, (+opt('epubFontSize') || 17) + dir)), false);
+        setOpt('epubFontSize', Math.min(40, Math.max(11, (+opt('epubFontSize') || 17) + dir)));
         applyEpubVars();
         toast(opt('epubFontSize') + 'px', 900);
       } else {
@@ -1047,7 +1307,15 @@ function wireReader() {
     // the page taller than the viewport, in which case the vertical axis belongs to the page.
     if (cur.mode === 'cont-h' && Math.abs(dy) > Math.abs(dx) &&
         surface.scrollHeight - surface.clientHeight <= 2) {
-      smoothBy((cur.rtl ? -1 : 1) * dy, 0);
+      smoothBy(dy, 0);
+      e.preventDefault();
+      return;
+    }
+    // Paged modes hold only the current spread, so scrolling can never reach the next page on
+    // its own. Walk down the page, then flip at the edge — which is what makes the touchpad
+    // able to move through a book without touching the arrow keys.
+    if (cur.mode === 'paged' && Math.abs(dy) >= Math.abs(dx)) {
+      wheelPaged(dy);
       e.preventDefault();
       return;
     }
@@ -1060,14 +1328,14 @@ function wireReader() {
   surface.addEventListener('pointerdown', (e) => {
     if (e.button !== 1) return;                  // middle button only
     smoothStop();
-    pan = { x: e.clientX, y: e.clientY, l: surface.scrollLeft, t: surface.scrollTop };
+    pan = { x: e.clientX, y: e.clientY, l: getSX(), t: surface.scrollTop, s: rtlActive() ? -1 : 1 };
     surface.setPointerCapture(e.pointerId);
     surface.style.cursor = 'grabbing';
     e.preventDefault();
   });
   surface.addEventListener('pointermove', (e) => {
     if (!pan) return;
-    surface.scrollLeft = pan.l - (e.clientX - pan.x);
+    setSX(pan.l - pan.s * (e.clientX - pan.x));
     surface.scrollTop = pan.t - (e.clientY - pan.y);
   });
   const endPan = () => { if (pan) smoothSync(); pan = null; surface.style.cursor = ''; };
@@ -1112,6 +1380,9 @@ async function openBook(id) {
   applyTheme();
   if (opt('keepAwake')) host.keepAwake(true);
 
+  // keep the local copy in step with the server's Unread -> InProgress promotion, so the next
+  // progress save cannot send a stale status back
+  if (b.status === 0) b.status = 1;
   api.post('/api/book/opened?id=' + encodeURIComponent(id)).catch(() => {});
   loadAnnots(id);
 
@@ -1161,6 +1432,19 @@ async function openBook(id) {
   updateChrome();
   renderToc();
   gotoPage(Math.min(b.currentPage || 0, Math.max(0, cur.count - 1)), true);
+
+  // gotoPage lands on the page's leading edge; the saved offset WITHIN that page is what makes
+  // it reopen exactly where you were rather than at the top of the right page. Cover stores
+  // ScrollX/ScrollY for precisely this and we were persisting them without ever reading them.
+  if (cur.mode !== 'paged' && (b.scrollX || b.scrollY)) {
+    requestAnimationFrame(() => {
+      smoothStop();
+      if (cur.mode === 'cont-h') setSX(b.scrollX || 0);
+      else surface.scrollTop = b.scrollY || 0;
+      smoothSync();
+      sweep();
+    });
+  }
 }
 
 function closeBook() {
@@ -1200,7 +1484,9 @@ async function buildPages() {
   cur.mode = resolveMode();
   pages.dataset.mode = cur.mode;
   pages.dataset.rtl = cur.rtl ? '1' : '0';
-  surface.dataset.mode = cur.mode;      // #surface needs it too, for the overflow rules
+  surface.dataset.rtl = cur.rtl ? '1' : '0';
+  surface.dataset.mode = cur.mode;
+  rtlSign = 0;                          // re-detect: the axis convention depends on direction      // #surface needs it too, for the overflow rules
   pages.textContent = '';
   cur.pages = [];
 
@@ -1243,19 +1529,25 @@ function fitContext() {
   };
 }
 
-// The page's box at zoom 1. Zoom is applied by CSS via --z, never baked in here.
+/* The page's box at zoom 1. Zoom is applied by CSS via --z, never baked in here.
+ *
+ * Each mode now does exactly what it says. The old code silently rewrote 'width' to fit-height
+ * whenever the layout was a horizontal row, so two of the four options produced an identical
+ * box and the control looked broken. Fit-width in a horizontal row is a legitimate choice —
+ * it just means you scroll down within a page and sideways between them.
+ */
 function fitBase(nat, ctx) {
   const c = ctx || fitContext();
-  const w1 = (c.availW - (c.cols - 1) * 2) / c.cols;
+  const perCol = (c.availW - (c.cols - 1) * 2) / c.cols;
   const ar = nat.h / nat.w;
   let w;
   switch (c.fit) {
-    case 'height': w = c.availH / ar; break;
-    case 'page': w = Math.min(w1, c.availH / ar); break;
-    case 'actual': w = nat.w; break;
-    default: w = w1;
+    case 'width':  w = perCol; break;                          // fill the width, scroll vertically
+    case 'height': w = c.availH / ar; break;                   // fill the height, scroll sideways
+    case 'page':   w = Math.min(perCol, c.availH / ar); break;  // whole page visible, no scrolling
+    case 'actual': w = nat.w; break;                           // 1:1 with the source
+    default:       w = perCol;
   }
-  if (c.mode === 'cont-h' && c.fit === 'width') w = c.availH / ar;  // a row scrolls sideways: fit the height
   w = Math.max(40, w);
   return { w: Math.round(w), h: Math.round(w * ar) };
 }
@@ -1302,20 +1594,6 @@ function resizeBoxes() {
   invalidateOffsets();
 }
 
-// Drop the rasterised copies so sweep() redraws them at the new scale; placeholders keep
-// their (already correct) boxes so nothing jumps.
-function invalidateRasters() {
-  const n = liveCount();
-  for (let i = 0; i < n; i++) {
-    const slot = cur.pages[i];
-    if (!slot || slot.state === 'idle') continue;
-    slot.liveGen++;
-    try { cur.source.unload(i, slot.el, slot); } catch (_) {}
-    slot.el.classList.add('pending');
-    slot.state = 'idle';
-  }
-  sweep();
-}
 
 let liveZoom = 1;              // the value CSS is currently showing
 let zoomRect = null;           // surface rect, cached for the duration of a gesture
@@ -1333,13 +1611,29 @@ function measureBase() {
 // During a gesture #pages is only *visually* scaled, so #surface would think the content is
 // still its unscaled size. The spacer is absolutely positioned, so giving it the scaled
 // dimensions restores correct scroll bounds without reflowing a single page.
+/* The scale origin has to match how the layout positions content on each axis.
+ *
+ * #pages centres its cross axis (align-items: center). On an axis with scroll room, content
+ * starts at the edge and scrolling handles position, so the origin belongs at 0. On an axis
+ * with NO scroll room the content is centred, and scaling about 0 drags it toward that edge —
+ * which is exactly why zooming out in vertical mode pushed the page leftward. Origin per axis,
+ * recomputed each frame so it stays right as zoom crosses the fits/doesn't-fit boundary.
+ */
+function gestureOrigin() {
+  const ox = maxSX() > 2 ? '0px' : '50%';
+  const oy = (surface.scrollHeight - surface.clientHeight) > 2 ? '0px' : '50%';
+  return ox + ' ' + oy;
+}
+
 function applyGestureScale(k) {
   if (k === 1) {
     pages.style.transform = '';
+    pages.style.transformOrigin = '';
     pages.style.willChange = '';
     spacer.hidden = true;
     return;
   }
+  pages.style.transformOrigin = gestureOrigin();
   pages.style.transform = 'scale(' + k + ')';
   pages.style.willChange = 'transform';
   spacer.style.width = Math.ceil(baseW * k) + 'px';
@@ -1347,14 +1641,6 @@ function applyGestureScale(k) {
   spacer.hidden = false;
 }
 
-// Fold the gesture's visual scale into real layout. Costs one reflow, paid once.
-function commitZoomLayout() {
-  committedZoom = liveZoom;
-  pages.style.setProperty('--z', String(liveZoom));
-  applyGestureScale(1);
-  measureBase();
-  invalidateOffsets();
-}
 
 // One transform write per frame, then let the compositor do it. Everything expensive —
 // layout, persisting to the server, re-rasterising — is deferred until the gesture stops.
@@ -1386,7 +1672,7 @@ function commitZoomFrame() {
   if (!p || !cur.book) return;
   if (!baseW) measureBase();
   const k = p.z / liveZoom;
-  const cx = surface.scrollLeft + p.ax;
+  const cx = getSX() + p.ax;
   const cy = surface.scrollTop + p.ay;
   liveZoom = p.z;
   suppressSweep = true;                 // the scroll writes below are ours, not the user's
@@ -1396,7 +1682,7 @@ function commitZoomFrame() {
   // slides toward whichever edge you are near — that is the "zoom leans right" drift.
   void surface.scrollWidth;
   // keep the point under the pointer fixed
-  surface.scrollLeft = cx * k - p.ax;
+  setSX(cx * k - p.ax);
   surface.scrollTop = cy * k - p.ay;
   smoothSync();                         // the glide must not fight the anchor
   badgeZoom(p.z);
@@ -1416,15 +1702,15 @@ function captureAnchor() {
   // scaled space first — mixing the two is what threw the view thousands of pixels on settle.
   const g = committedZoom ? liveZoom / committedZoom : 1;
   const horiz = cur.mode === 'cont-h';
-  const cxv = surface.scrollLeft + surface.clientWidth / 2;
+  const cxv = getSX() + surface.clientWidth / 2;
   const cyv = surface.scrollTop + surface.clientHeight / 2;
   const target = horiz ? cxv : cyv;
 
   let best = 0, bestD = Infinity;
   for (let i = 0; i < n; i++) {
     const el = cur.pages[i].el;
-    const a = (horiz ? el.offsetLeft : el.offsetTop) * g;
-    const s = (horiz ? el.offsetWidth : el.offsetHeight) * g;
+    const a = (horiz ? pageStart(el) : el.offsetTop) * g;
+    const s = pageSize(el) * g;
     const d = Math.abs(a + s / 2 - target);
     if (d < bestD) { bestD = d; best = i; }
   }
@@ -1432,7 +1718,7 @@ function captureAnchor() {
   const w = (el.offsetWidth || 1) * g, h = (el.offsetHeight || 1) * g;
   return {
     i: best,
-    fx: (cxv - el.offsetLeft * g) / w,
+    fx: (cxv - (horiz ? pageStart(el) : el.offsetLeft) * g) / w,
     fy: (cyv - el.offsetTop * g) / h,
   };
 }
@@ -1443,9 +1729,8 @@ function restoreAnchor(a) {
   if (!el) return;
   // by now the transform is cleared, so layout space IS visual space
   const w = el.offsetWidth || 1, h = el.offsetHeight || 1;
-  const maxX = Math.max(0, surface.scrollWidth - surface.clientWidth);
   const maxY = Math.max(0, surface.scrollHeight - surface.clientHeight);
-  surface.scrollLeft = Math.max(0, Math.min(maxX, el.offsetLeft + a.fx * w - surface.clientWidth / 2));
+  setSX(pageStart(el) + a.fx * w - surface.clientWidth / 2);
   surface.scrollTop = Math.max(0, Math.min(maxY, el.offsetTop + a.fy * h - surface.clientHeight / 2));
 }
 
@@ -1477,7 +1762,7 @@ function settleZoom() {
   restoreAnchor(anchor);
   smoothSync();
   suppressSweep = false;
-  setOpt('zoom', liveZoom, true);
+  setOpt('zoom', liveZoom);
   rerenderInPlace();
 }
 
@@ -1510,12 +1795,17 @@ function renderPagedSlots() {
   const pm = opt('pageMode');
   let start = cur.page;
   if (n === 2) {
-    // twoCover offsets the pairing by one so the cover sits alone and every spread after
-    // it aligns the way the book was printed (Cover's "two pages, cover first").
-    const off = pm === 'twoCover' ? 1 : 0;
-    start = Math.max(0, Math.floor((cur.page + off) / 2) * 2 - off);
+    if (pm === 'twoCover') {
+      // Page 0 is the cover and sits ALONE; pairs start at 1 (1|2, 3|4, ...). The old
+      // arithmetic paired 0 with 1 and then showed 1 again in the next spread.
+      start = cur.page === 0 ? 0 : 1 + Math.floor((cur.page - 1) / 2) * 2;
+    } else {
+      start = Math.floor(cur.page / 2) * 2;
+    }
   }
-  for (let k = 0; k < n; k++) {
+  // the cover in twoCover mode occupies its spread alone
+  const shown = (pm === 'twoCover' && start === 0) ? 1 : n;
+  for (let k = 0; k < shown; k++) {
     const i = start + k;
     if (i >= cur.count) {
       const blank = document.createElement('div');
@@ -1545,8 +1835,9 @@ const SCROLL_EASE = { heavy: 0.17, medium: 0.26, snappy: 0.40 };
 const SCROLL_GAIN = 1.7;
 const smooth = { x: 0, y: 0, active: false, raf: 0 };
 
+// smooth.x is LOGICAL (0 = reading start), so the glide works identically in RTL.
 function smoothSync() {
-  smooth.x = surface.scrollLeft;
+  smooth.x = getSX();
   smooth.y = surface.scrollTop;
 }
 
@@ -1558,17 +1849,23 @@ function smoothStop() {
 }
 
 function smoothBy(dx, dy) {
-  const feel = opt('scrollFeel');
-  if (feel === 'off') {
-    surface.scrollLeft += dx;
-    surface.scrollTop += dy;
+  if (!smooth.active) smoothSync();
+  smoothTo(smooth.x + dx, smooth.y + dy);
+}
+
+function smoothTo(x, y) {
+  const maxY = Math.max(0, surface.scrollHeight - surface.clientHeight);
+  const cx = Math.max(0, Math.min(maxSX(), x));
+  const cy = Math.max(0, Math.min(maxY, y));
+  if (opt('scrollFeel') === 'off') {
+    setSX(cx);
+    surface.scrollTop = cy;
+    smoothSync();
     return;
   }
   if (!smooth.active) smoothSync();
-  const maxX = Math.max(0, surface.scrollWidth - surface.clientWidth);
-  const maxY = Math.max(0, surface.scrollHeight - surface.clientHeight);
-  smooth.x = Math.max(0, Math.min(maxX, smooth.x + dx));
-  smooth.y = Math.max(0, Math.min(maxY, smooth.y + dy));
+  smooth.x = cx;
+  smooth.y = cy;
   if (!smooth.active) {
     smooth.active = true;
     smooth.raf = requestAnimationFrame(smoothTick);
@@ -1576,18 +1873,19 @@ function smoothBy(dx, dy) {
 }
 
 function smoothTick() {
-  const ease = SCROLL_EASE[opt('scrollFeel')] || SCROLL_EASE.heavy;
-  const dx = smooth.x - surface.scrollLeft;
+  const ease = SCROLL_EASE[opt('scrollFeel')] || SCROLL_EASE.medium;
+  const nowX = getSX();
+  const dx = smooth.x - nowX;
   const dy = smooth.y - surface.scrollTop;
   // sub-pixel remainder: land exactly and stop, so we never spin a rAF forever
   if (Math.abs(dx) < 0.35 && Math.abs(dy) < 0.35) {
-    surface.scrollLeft = smooth.x;
+    setSX(smooth.x);
     surface.scrollTop = smooth.y;
     smooth.active = false;
     smooth.raf = 0;
     return;
   }
-  surface.scrollLeft += dx * ease;
+  setSX(nowX + dx * ease);
   surface.scrollTop += dy * ease;
   smooth.raf = requestAnimationFrame(smoothTick);
 }
@@ -1605,6 +1903,54 @@ function onScroll() {
 // declared count.
 function liveCount() { return Math.min(cur.count, cur.pages.length); }
 
+/* ---- RTL coordinates ----
+ * With `direction: rtl` the browser flips the horizontal axis, and browsers historically
+ * disagree about whether scrollLeft then runs 0 -> -max or max -> 0. Rather than assume,
+ * detect it once per layout and express everything internally in LOGICAL space: 0 is always
+ * the first page and it always increases as you read forward, whichever way the pixels go.
+ */
+let rtlSign = 0;               // 0 = unknown, -1 = negative convention, +1 = positive
+function rtlActive() { return cur.rtl && cur.mode === 'cont-h'; }
+
+function detectRtlSign() {
+  if (!rtlActive()) { rtlSign = 0; return; }
+  const keep = surface.scrollLeft;
+  surface.scrollLeft = -99999;
+  rtlSign = surface.scrollLeft < 0 ? -1 : 1;
+  surface.scrollLeft = keep;
+}
+
+function maxSX() { return Math.max(0, surface.scrollWidth - surface.clientWidth); }
+
+// logical horizontal scroll offset (0 = reading start)
+function getSX() {
+  if (!rtlActive()) return surface.scrollLeft;
+  if (rtlSign === 0) detectRtlSign();
+  return rtlSign < 0 ? -surface.scrollLeft : maxSX() - surface.scrollLeft;
+}
+
+function setSX(v) {
+  const clamped = Math.max(0, Math.min(maxSX(), v));
+  if (!rtlActive()) { surface.scrollLeft = clamped; return; }
+  if (rtlSign === 0) detectRtlSign();
+  surface.scrollLeft = rtlSign < 0 ? -clamped : maxSX() - clamped;
+}
+
+// logical start offset of a page along the scroll axis
+let rtlOrigin = 0;             // right edge of page 0 = the reading start in RTL
+function refreshRtlOrigin() {
+  if (!rtlActive() || !cur.pages.length) { rtlOrigin = 0; return; }
+  const first = cur.pages[0].el;
+  rtlOrigin = first.offsetLeft + first.offsetWidth;
+}
+
+function pageStart(el) {
+  if (cur.mode !== 'cont-h') return el.offsetTop;
+  if (!rtlActive()) return el.offsetLeft;
+  return Math.max(0, rtlOrigin - (el.offsetLeft + el.offsetWidth));
+}
+function pageSize(el) { return cur.mode === 'cont-h' ? el.offsetWidth : el.offsetHeight; }
+
 /* Offsets are cached and searched, not scanned. The old version read offsetLeft/offsetTop/
  * offsetWidth/offsetHeight for every page on every scroll frame — ~1,400 forced layout reads
  * per frame on a 350-page book, which is why scrolling felt heavy on its own and became
@@ -1616,25 +1962,30 @@ function invalidateOffsets() { offsets = null; }
 
 function buildOffsets() {
   const n = liveCount();
+  refreshRtlOrigin();
   const horiz = cur.mode === 'cont-h';
   const starts = new Float64Array(n);
   const ends = new Float64Array(n);
+  // logical space, so the array stays ascending in index even when reading right-to-left
   for (let i = 0; i < n; i++) {
     const el = cur.pages[i].el;
-    const a = horiz ? el.offsetLeft : el.offsetTop;
+    const a = pageStart(el);
     starts[i] = a;
-    ends[i] = a + (horiz ? el.offsetWidth : el.offsetHeight);
+    ends[i] = a + pageSize(el);
   }
   offsets = { starts, ends, n };
-  offsetsAxis = horiz ? 'h' : 'v';
+  offsetsAxis = (horiz ? 'h' : 'v') + (rtlActive() ? 'r' : '');
 }
 
-// first index whose end is past `pos`
+// First index still meaningfully in view. The epsilon matters: landing exactly on page N's
+// leading edge leaves page N-1 ending precisely at `pos`, and counting that as visible made
+// `step` re-target the same page forever.
+const EDGE_EPS = 2;
 function lowerBound(ends, n, pos) {
   let lo = 0, hi = n - 1, ans = n - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (ends[mid] >= pos) { ans = mid; hi = mid - 1; } else lo = mid + 1;
+    if (ends[mid] > pos + EDGE_EPS) { ans = mid; hi = mid - 1; } else lo = mid + 1;
   }
   return ans;
 }
@@ -1647,8 +1998,9 @@ function visibleRange() {
     return [s, Math.min(n - 1, s + perScreen() - 1)];
   }
   const horiz = cur.mode === 'cont-h';
-  if (!offsets || offsets.n !== n || offsetsAxis !== (horiz ? 'h' : 'v')) buildOffsets();
-  const start = horiz ? surface.scrollLeft : surface.scrollTop;
+  const wantAxis = (horiz ? 'h' : 'v') + (rtlActive() ? 'r' : '');
+  if (!offsets || offsets.n !== n || offsetsAxis !== wantAxis) buildOffsets();
+  const start = horiz ? getSX() : surface.scrollTop;
   const size = horiz ? surface.clientWidth : surface.clientHeight;
   const lo = lowerBound(offsets.ends, n, start);
   let hi = lo;
@@ -1735,12 +2087,55 @@ function step(dir) {
     gotoPage(cur.page + dir * perScreen(), true);
     return;
   }
+  // Advance by exactly ONE page. Scrolling 0.9x the viewport looks right in a vertical column
+  // but at fit-height in a horizontal row a page is only a third of the viewport wide, so one
+  // press skipped three or four of them.
   const horiz = cur.mode === 'cont-h';
+  const target = Math.max(0, Math.min(liveCount() - 1, cur.page + dir));
+  const el = cur.pages[target] && cur.pages[target].el;
+  if (el) { glideToPage(target); return; }
   const amount = (horiz ? surface.clientWidth : surface.clientHeight) * 0.9;
-  const sign = (horiz && cur.rtl) ? -dir : dir;
-  // through the glide, so a keyed page turn has the same weight as a scrolled one
-  if (horiz) smoothBy(sign * amount, 0);
-  else smoothBy(0, sign * amount);
+  if (horiz) smoothBy(dir * amount, 0);
+  else smoothBy(0, dir * amount);
+}
+
+// Glide to a page's leading edge, letting the weighted scroll carry it.
+function glideToPage(i) {
+  const el = cur.pages[i] && cur.pages[i].el;
+  if (!el) return;
+  const pad = opt('gap');
+  if (cur.mode === 'cont-h') smoothTo(pageStart(el) - pad, surface.scrollTop);
+  else smoothTo(getSX(), el.offsetTop - pad);
+  cur.page = i;
+  updateReadout();
+  saveProgress(false);
+  markTocCurrent();
+}
+
+/* Wheel handling for the paged modes. A page taller than the viewport is walked first; a flip
+ * only happens once the edge is actually reached, and then not again until a short cooldown
+ * passes — otherwise a single trackpad flick (which fires dozens of events) would tear through
+ * five pages at once. */
+let flipAt = 0;
+function wheelPaged(dy) {
+  const dir = dy > 0 ? 1 : -1;
+  const max = surface.scrollHeight - surface.clientHeight;
+  if (max > 2) {
+    const atEdge = dir > 0 ? surface.scrollTop >= max - 2 : surface.scrollTop <= 2;
+    if (!atEdge) { smoothBy(0, dy); return; }
+  }
+  const now = performance.now();
+  if (now - flipAt < 260) return;             // still the tail of the last flick
+  const from = cur.page;
+  gotoPage(cur.page + dir * perScreen(), true);
+  if (cur.page === from) return;              // already at one end of the book
+  flipAt = now;
+  // arrive at the edge you came from, so a long document reads continuously
+  requestAnimationFrame(() => {
+    smoothStop();
+    surface.scrollTop = dir > 0 ? 0 : Math.max(0, surface.scrollHeight - surface.clientHeight);
+    smoothSync();
+  });
 }
 
 // In paged mode at fit-width a page is taller than the viewport, so PageDn/Space should walk
@@ -1750,8 +2145,11 @@ function scrollOrStep(dir) {
   if (cur.mode === 'paged') {
     const max = surface.scrollHeight - surface.clientHeight;
     if (max > 2) {
-      const atEdge = dir > 0 ? surface.scrollTop >= max - 2 : surface.scrollTop <= 2;
-      if (!atEdge) { surface.scrollTop += dir * surface.clientHeight * 0.88; return; }
+      // compare against where the glide is HEADING, not where it currently is, or a press
+      // during momentum reads as 'not at the edge yet' and gets swallowed
+      const at = smooth.active ? smooth.y : surface.scrollTop;
+      const atEdge = dir > 0 ? at >= max - 2 : at <= 2;
+      if (!atEdge) { smoothBy(0, dir * surface.clientHeight * 0.88); return; }
       const from = cur.page;
       gotoPage(cur.page + dir * perScreen(), true);
       if (cur.page !== from) {
@@ -1777,7 +2175,7 @@ function gotoPage(i, hard) {
     const el = cur.pages[i] && cur.pages[i].el;
     if (el) {
       smoothStop();                       // a jump, not a glide: land immediately
-      if (cur.mode === 'cont-h') surface.scrollLeft = el.offsetLeft - opt('gap');
+      if (cur.mode === 'cont-h') setSX(pageStart(el) - opt('gap'));
       else surface.scrollTop = el.offsetTop - opt('gap');
       smoothSync();
     }
@@ -1788,10 +2186,26 @@ function gotoPage(i, hard) {
   if (hard) markTocCurrent();
 }
 
+/* Which page are you actually on?
+ *
+ * This used to be `cur.mode === 'cont-h' ? lo : lo` — a dead ternary that always took the FIRST
+ * visible index. At fit-height three pages share the screen, so at maximum scroll `lo` is
+ * count-3: progress capped short of 100%, and "Finished" was mathematically unreachable.
+ * The page a reader means is the one under the middle of the viewport.
+ */
 function trackPage() {
   if (cur.mode === 'paged') return;
-  const [lo, hi] = visibleRange();
-  const p = cur.mode === 'cont-h' ? lo : lo;
+  const n = liveCount();
+  if (!n) return;
+  const [lo] = visibleRange();
+  /* The page you are "on" is the one at the reading edge — the first one in view. Using the
+   * centre-most page instead disagreed with explicit navigation: gliding to page 1's leading
+   * edge left pages 1..3 on screen, the centre one was 2, and one arrow press reported two
+   * pages. Completion no longer depends on this number (readProgress reads the scroll position),
+   * so the leading edge is free to be the honest answer — except at the very end of the strip,
+   * where the last page IS on screen and the readout should say so. */
+  let p = lo;
+  if (readProgress() >= 0.999) p = n - 1;
   if (p !== cur.page) {
     cur.page = p;
     updateReadout();
@@ -1800,16 +2214,47 @@ function trackPage() {
   }
 }
 
+// Fraction of the book consumed. In continuous modes this comes from the scroll position, so it
+// reaches exactly 1 at the end of the strip no matter how many pages share the viewport.
+function readProgress() {
+  const n = liveCount();
+  if (n <= 1) return cur.page > 0 ? 1 : 0;
+  if (cur.mode === 'paged') return Math.min(1, cur.page / (n - 1));
+  const horiz = cur.mode === 'cont-h';
+  const max = horiz ? maxSX() : (surface.scrollHeight - surface.clientHeight);
+  if (max <= 2) return 1;                       // whole book fits on screen
+  const at = horiz ? getSX() : surface.scrollTop;
+  return Math.max(0, Math.min(1, at / max));
+}
+
 let progTimer = null;
 function saveProgress(now) {
   if (!cur.book) return;
   const b = cur.book;
   b.currentPage = cur.page;
-  b.scrollX = surface.scrollLeft;
+  b.scrollX = getSX();
   b.scrollY = surface.scrollTop;
-  if (cur.count > 1) b.progress = cur.page / (cur.count - 1);
-  if (cur.page >= cur.count - 1 && b.status !== 2) b.status = 2;
-  const patch = { currentPage: b.currentPage, scrollX: b.scrollX, scrollY: b.scrollY, status: b.status, lastRead: Date.now() };
+  b.progress = readProgress();
+
+  /* Status was the bug behind an always-empty "Currently reading". Opening a book POSTs
+   * /api/book/opened, and the server promotes Unread -> InProgress. But this patch then sent
+   * `status: b.status` from the CLIENT, which still held the pre-open value of 0 — so every
+   * progress save immediately clobbered the promotion back to Unread. Measured: 0 books
+   * reading while 12 had real progress.
+   *
+   * Only send status when this client is the one deciding it, and derive it from the position
+   * rather than echoing a value we may not own. */
+  const patch = { currentPage: b.currentPage, scrollX: b.scrollX, scrollY: b.scrollY,
+                  progress: b.progress, lastRead: Date.now() };
+
+  // A one-page PDF or single-image CBZ is 100% read the instant it opens, which used to file it
+  // as Finished before the user had looked at it — and it could then never be un-finished.
+  // Completion needs both the end AND a real book, or an explicit choice from the book menu.
+  const atEnd = b.progress >= 0.995;
+  const multiPage = cur.count > 1;
+  if (atEnd && multiPage && b.status !== 2) { b.status = 2; patch.status = 2; }
+  else if (!atEnd && b.status !== 1) { b.status = 1; patch.status = 1; }
+
   clearTimeout(progTimer);
   if (now) patchBook(b.id, patch);
   else progTimer = setTimeout(() => patchBook(b.id, patch), 700);
@@ -1857,6 +2302,7 @@ function renderMarkers() {
 // Aquile lets you choose what the footer shows; same set here.
 function applyFooter() {
   const mode = opt('footer') || 'pages-title-progress';
+  document.body.classList.toggle('no-footer', mode === 'none');
   $('scrollbar').hidden = mode === 'none';
   $('sb-readout').hidden = mode === 'none';
   $('sb-track').style.display = (mode === 'pages') ? 'none' : '';
@@ -1913,7 +2359,8 @@ function togglePane() {
   document.body.classList.toggle('pane-open', !p.hidden);
   $('btn-toc').classList.toggle('on', !p.hidden);
   if (!p.hidden) { renderToc(); renderMarks(); }
-  if (cur.book) sweep();
+  // the pane takes 288px off the stage, so every page box is now the wrong size
+  if (cur.book) requestAnimationFrame(() => { resizeBoxes(); invalidateOffsets(); sweep(); });
 }
 
 function renderToc() {
@@ -2014,7 +2461,7 @@ const FIT_LABEL = { width: 'Fit W', height: 'Fit H', page: 'Fit page', actual: '
 
 function cyclePageMode() {
   const i = PAGE_MODES.indexOf(opt('pageMode'));
-  setOpt('pageMode', PAGE_MODES[(i + 1) % PAGE_MODES.length], true);
+  setOpt('pageMode', PAGE_MODES[(i + 1) % PAGE_MODES.length]);
   relayout(true);
   updateChrome();
   toast(PAGE_MODE_LABEL[opt('pageMode')]);
@@ -2022,7 +2469,7 @@ function cyclePageMode() {
 
 function cycleFitMode() {
   const i = FIT_MODES.indexOf(opt('fitMode'));
-  setOpt('fitMode', FIT_MODES[(i + 1) % FIT_MODES.length], true);
+  setOpt('fitMode', FIT_MODES[(i + 1) % FIT_MODES.length]);
   relayout(true);
   updateChrome();
   toast(FIT_LABEL[opt('fitMode')]);
@@ -2035,6 +2482,9 @@ function setRtl(on) {
     patchBook(cur.book.id, { isManga: on });
   }
   pages.dataset.rtl = on ? '1' : '0';
+  surface.dataset.rtl = on ? '1' : '0';
+  rtlSign = 0;
+  invalidateOffsets();
   updateChrome();
   updateReadout();
   toast(on ? 'Right-to-left (manga)' : 'Left-to-right');
@@ -2042,15 +2492,22 @@ function setRtl(on) {
 
 function updateChrome() {
   const reading = !!cur.book;
-  for (const id of ['btn-back', 'btn-pagemode', 'btn-fitmode', 'btn-manga', 'btn-bookmark', 'btn-toc']) {
+  for (const id of ['btn-back', 'btn-pagemode', 'btn-fitmode', 'btn-manga', 'btn-bookmark', 'btn-fav', 'btn-toc', 'btn-full']) {
     $(id).hidden = !reading;
   }
+  // the sidebar belongs to the library; while reading it has nothing to toggle
+  $('btn-side').hidden = reading;
   $('btn-axis').hidden = !reading || opt('pageMode') !== 'cont';
   if (!reading) return;
   $('btn-pagemode').textContent = PAGE_MODE_LABEL[opt('pageMode')];
   $('btn-fitmode').textContent = FIT_LABEL[opt('fitMode')];
   $('btn-axis').textContent = opt('contAxis') === 'h' ? '↔' : '↕';
   $('btn-manga').classList.toggle('on', cur.rtl);
+  const fav = !!(cur.book && cur.book.favorite);
+  $('btn-fav').classList.toggle('on', fav);
+  $('btn-fav').textContent = fav ? '★' : '☆';
+  $('btn-fav').title = fav ? 'Remove from favourites (D)' : 'Favourite this book (D)';
+  $('btn-full').classList.toggle('on', isFullscreen);
 }
 
 /* ============================ epub ============================ */
@@ -2065,6 +2522,9 @@ async function openEpub(book) {
   cur.mode = 'cont-v';
   pages.dataset.mode = 'cont-v';
   pages.dataset.rtl = '0';
+  surface.dataset.mode = 'cont-v';
+  surface.dataset.rtl = '0';
+  rtlSign = 0;
   pages.textContent = '';
   cur.pages = [];
   applyEpubVars();
@@ -2178,7 +2638,14 @@ function wireKeys() {
     const ctrl = e.ctrlKey || e.metaKey;
     let handled = true;
     switch (true) {
+      case k === 'Escape' && isFullscreen: toggleFullscreen(false); break;
       case k === 'Backspace' || k === 'Escape': closeBook(); break;
+      case k === 'F11': toggleFullscreen(); break;
+      case k === 'd' || k === 'D': if (cur.book) { toggleFavourite(cur.book, null); updateChrome(); } break;
+      // ctrl variants MUST precede the plain ones: switch(true) takes the first match, so
+      // `k === 'PageDown'` above would have swallowed Ctrl+PageDown and next-book never fired
+      case k === 'PageDown' && ctrl: nextBook(1); break;
+      case k === 'PageUp' && ctrl: nextBook(-1); break;
       case k === 'PageDown' || k === ' ': scrollOrStep(1); break;
       case k === 'PageUp': scrollOrStep(-1); break;
       case k === 'ArrowRight': step(cur.rtl ? -1 : 1); break;
@@ -2189,12 +2656,10 @@ function wireKeys() {
       case k === 'End': gotoPage(cur.count - 1, true); break;
       case k === 's' || k === 'S': step(1); break;
       case k === 'z' || k === 'Z': step(-1); break;
-      case (k === 'PageDown' && ctrl): nextBook(1); break;
-      case (k === 'PageUp' && ctrl): nextBook(-1); break;
       case k === 'm' || k === 'M': setRtl(!cur.rtl); break;
       case k === 'p' || k === 'P': cyclePageMode(); break;
       case k === 'f' && !ctrl: cycleFitMode(); break;
-      case k === 'f' && ctrl: host.send({ cmd: 'fullscreen' }); break;
+      case k === 'f' && ctrl: toggleFullscreen(); break;
       case k === 'b' || k === 'B': toggleBookmark(); break;
       case k === 't' || k === 'T': togglePane(); break;
       case k === 'n' || k === 'N': cycleBrightness(); break;
@@ -2211,7 +2676,7 @@ function cycleBrightness() {
   const steps = [0, 0.2, 0.4, 0.6];
   const i = steps.indexOf(+opt('brightness'));
   const v = steps[(i + 1) % steps.length];
-  setOpt('brightness', v, true);
+  setOpt('brightness', v);
   $('dim').style.opacity = String(v);
   toast(v === 0 ? 'Brightness: full' : 'Dimmed ' + Math.round(v * 100) + '%');
 }
@@ -2313,7 +2778,7 @@ function openSettings() {
         b.style.color = t.fg;
       }
       b.onclick = () => {
-        setOpt('pageTheme', t.id, true);
+        setOpt('pageTheme', t.id);
         applyPageTheme();
         syncNativeTheme();
         grid.querySelectorAll('.pt').forEach((x) => x.classList.toggle('on', x === b));
@@ -2337,8 +2802,8 @@ function openSettings() {
       bgI.type = 'color'; bgI.value = opt('customPageBg');
       const fgI = document.createElement('input');
       fgI.type = 'color'; fgI.value = opt('customPageFg');
-      bgI.oninput = () => { setOpt('customPageBg', bgI.value, false); applyPageTheme(); };
-      fgI.oninput = () => { setOpt('customPageFg', fgI.value, false); applyPageTheme(); };
+      bgI.oninput = () => { setOpt('customPageBg', bgI.value); applyPageTheme(); };
+      fgI.oninput = () => { setOpt('customPageFg', fgI.value); applyPageTheme(); };
       customRow.append(l, bgI, fgI);
     }
     body.appendChild(customRow);
@@ -2369,7 +2834,7 @@ function openSettings() {
       cap.textContent = L.label;
       b.append(art, cap);
       b.onclick = () => {
-        setOpt('pageMode', L.id, true);
+        setOpt('pageMode', L.id);
         pl.querySelectorAll('.pl').forEach((x) => x.classList.toggle('on', x === b));
         if (cur.book) { relayout(true); updateChrome(); }
         toast(L.label);

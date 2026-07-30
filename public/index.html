@@ -33,8 +33,10 @@
     <button class="tbtn" id="btn-fitmode"   title="Fit mode (F)" hidden></button>
     <button class="tbtn" id="btn-manga"     title="Manga / right-to-left (M)" hidden>RTL</button>
     <button class="tbtn" id="btn-axis"      title="Scroll direction" hidden></button>
-    <button class="tbtn" id="btn-bookmark"  title="Bookmark this page (B)" hidden>&#9734;</button>
+    <button class="tbtn" id="btn-bookmark"  title="Bookmark this page (B)" hidden>&#9741;</button>
+    <button class="tbtn" id="btn-fav"       title="Favourite this book (D)" hidden>&#9734;</button>
     <button class="tbtn" id="btn-toc"       title="Contents (T)" hidden>&#9776;</button>
+    <button class="tbtn" id="btn-full"      title="Full screen (F11)" hidden>&#9974;</button>
     <button class="tbtn" id="btn-settings"  title="Settings">&#9881;</button>
   </div>
   <div id="tb-win">
@@ -107,7 +109,33 @@
           <input id="tile-size" type="range" min="110" max="300" step="10" value="164">
         </label>
       </div>
-      <div id="grid" tabindex="0"></div>
+      <div id="scroller" tabindex="0">
+        <!-- Home sections sit above the library and share its scroller, so the whole page
+             scrolls as one surface rather than nesting scroll areas. -->
+        <section id="home" hidden>
+          <div class="home-cols">
+            <div class="home-sec">
+              <div class="home-head">
+                <h2>Continue reading</h2>
+                <button class="home-link" id="home-lib">Open library <span>&rsaquo;</span></button>
+              </div>
+              <div class="recent-lay">
+                <div id="home-hero"></div>
+                <div id="home-recent" class="mini-grid"></div>
+              </div>
+            </div>
+            <div class="home-sec">
+              <div class="home-head">
+                <h2>Favourite books</h2>
+                <button class="home-link" id="home-favall">See all <span>&rsaquo;</span></button>
+              </div>
+              <div id="home-fav" class="mini-grid fav"></div>
+            </div>
+          </div>
+          <div class="home-rule"></div>
+        </section>
+        <div id="grid"></div>
+      </div>
       <div id="empty" hidden>
         <h2>No books yet</h2>
         <p>Add the folder that holds your books and comics. Shepherd Reader indexes

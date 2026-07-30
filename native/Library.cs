@@ -47,10 +47,16 @@ namespace ShepherdReader
         // Per-book setting overrides layered over the globals (Comics++'s two-tier model).
         public Dictionary<string, object> Settings;
 
+        // Set by the reader from the actual scroll position. In a continuous strip several pages
+        // share the viewport, so a page index alone can never reach 100% - the reader's own
+        // measurement is the accurate one. -1 means "not reported, fall back to the page index".
+        public double ReportedProgress = -1;
+
         public double Progress
         {
             get
             {
+                if (ReportedProgress >= 0) return Math.Min(1, ReportedProgress);
                 if (Pages <= 1) return CurrentPage > 0 ? 1 : 0;
                 double p = (double)CurrentPage / (Pages - 1);
                 return p < 0 ? 0 : (p > 1 ? 1 : p);
@@ -86,6 +92,7 @@ namespace ShepherdReader
             d["hasCover"] = HasCover;
             if (Missing) d["missing"] = true;
             d["progress"] = Progress;
+            if (ReportedProgress >= 0) d["reportedProgress"] = ReportedProgress;
             if (Settings != null && Settings.Count > 0) d["settings"] = Settings;
             return d;
         }
@@ -119,6 +126,7 @@ namespace ShepherdReader
             b.Size = Json.GetLong(o, "size", 0);
             b.MTime = Json.GetLong(o, "mtime", 0);
             b.HasCover = Json.GetBool(o, "hasCover", false);
+            b.ReportedProgress = Json.GetNum(o, "reportedProgress", -1);
             b.Missing = Json.GetBool(o, "missing", false);
             b.Settings = Json.Obj(Json.Get(o, "settings"));
             return b;
@@ -566,6 +574,7 @@ namespace ShepherdReader
                 if (p.ContainsKey("scrollY")) b.ScrollY = Json.GetNum(patch, "scrollY", b.ScrollY);
                 if (p.ContainsKey("zoom")) b.Zoom = Json.GetNum(patch, "zoom", b.Zoom);
                 if (p.ContainsKey("pages")) b.Pages = Json.GetInt(patch, "pages", b.Pages);
+                if (p.ContainsKey("progress")) b.ReportedProgress = Math.Max(-1, Math.Min(1, Json.GetNum(patch, "progress", b.ReportedProgress)));
                 if (p.ContainsKey("status")) b.Status = Math.Max(0, Math.Min(2, Json.GetInt(patch, "status", b.Status)));
                 if (p.ContainsKey("favorite")) b.Favorite = Json.GetBool(patch, "favorite", b.Favorite);
                 if (p.ContainsKey("hidden")) b.Hidden = Json.GetBool(patch, "hidden", b.Hidden);

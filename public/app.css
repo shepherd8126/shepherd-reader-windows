@@ -24,8 +24,28 @@ body {
   --page-bg: #000000;
   --shadow: 0 2px 10px rgba(0,0,0,.45);
   --tb-h: 44px;
-  --edge: 16px;      /* single inset used on every outer edge, so nothing touches the frame */
-  --side-w: 232px;   /* sidebar width; the collapse animation slides by exactly this */
+  --edge: 22px;      /* single inset used on every outer edge, so nothing touches the frame */
+  --side-w: 248px;   /* sidebar width; the collapse animation slides by exactly this */
+
+  /* Spacing scale. One ladder, used everywhere, so rhythm is consistent instead of a hundred
+     ad-hoc paddings. Roughly 1.4x steps — enough contrast between adjacent steps to read as
+     deliberate. */
+  --s1: 2px;  --s2: 4px;  --s3: 8px;  --s4: 12px;
+  --s5: 18px; --s6: 26px; --s7: 38px; --s8: 54px;
+
+  /* Radii: small controls, cards, panels, pills */
+  --r1: 6px; --r2: 9px; --r3: 13px; --r4: 18px;
+
+  /* Elevation. Layered rather than a single blurry drop, which is what makes a surface read as
+     floating above the page instead of stuck to it with a shadow decal. */
+  --lift-1: 0 1px 2px rgba(0,0,0,.28), 0 2px 6px rgba(0,0,0,.18);
+  --lift-2: 0 2px 4px rgba(0,0,0,.30), 0 8px 22px rgba(0,0,0,.28);
+  --lift-3: 0 4px 8px rgba(0,0,0,.32), 0 18px 46px rgba(0,0,0,.40);
+
+  /* Motion. One curve, two durations — anything else starts to feel arbitrary. */
+  --ease: cubic-bezier(.2, .7, .3, 1);
+  --fast: .16s;
+  --slow: .28s;
 
   /* frosted glass. Panels float over content, so a real backdrop blur reads as depth
      rather than as a flat grey box. */
@@ -48,6 +68,9 @@ body {
 }
 
 body[data-theme="light"] {
+  --lift-1: 0 1px 2px rgba(60,55,45,.10), 0 2px 6px rgba(60,55,45,.07);
+  --lift-2: 0 2px 4px rgba(60,55,45,.10), 0 8px 22px rgba(60,55,45,.12);
+  --lift-3: 0 4px 8px rgba(60,55,45,.12), 0 18px 46px rgba(60,55,45,.18);
   --bg: #f7f6f3; --bg-2: #ffffff; --bg-3: #eceae5;
   --fg: #1c1c1e; --fg-dim: #5f5f68; --fg-faint: #96969e;
   --line: #dcdad4; --accent: #FE7E34; --page-bg: #e6e4df;
@@ -60,6 +83,9 @@ body[data-theme="light"] {
 /* Warmer and lighter than the old sepia — pulled off the Quran.com palette the user
    pointed at: ivory paper, soft tan chrome, dark umber text. */
 body[data-theme="sepia"] {
+  --lift-1: 0 1px 2px rgba(90,70,35,.12), 0 2px 6px rgba(90,70,35,.09);
+  --lift-2: 0 2px 4px rgba(90,70,35,.12), 0 8px 22px rgba(90,70,35,.14);
+  --lift-3: 0 4px 8px rgba(90,70,35,.14), 0 18px 46px rgba(90,70,35,.20);
   --bg: #f3ece0; --bg-2: #fbf6ec; --bg-3: #e6dbc7;
   --fg: #33291c; --fg-dim: #6a5b44; --fg-faint: #9a8a6f;
   --line: #ddd0b8; --accent: #FE7E34; --page-bg: #e8dfcc;
@@ -85,16 +111,16 @@ body[data-theme="black"] {
    so a theme cannot just recolour it — Night and Sepia carry a CSS filter that retints the
    pixels, which is how a scanned page can actually be read at 2am. EPUB is real text, so it
    takes --page-fg directly. */
-body[data-page="white"]     { --page-bg: #ffffff; --page-fg: #1a1a1a; --page-filter: none; }
+body[data-page="white"]     { --page-bg: #f0f0f2; --page-fg: #1a1a1a; --page-paper: #ffffff; --page-filter: none; }
 /* Aquile's own Silver, from its settings store: BackColor #CECECE / ForeColor #000000 */
-body[data-page="silver"]    { --page-bg: #cecece; --page-fg: #000000; --page-filter: none; }
-body[data-page="sepia"]     { --page-bg: #faf4e6; --page-fg: #3b3122;
+body[data-page="silver"]    { --page-bg: #b8b8b8; --page-fg: #000000; --page-paper: #cecece; --page-filter: none; }
+body[data-page="sepia"]     { --page-bg: #e9dfc9; --page-fg: #3b3122; --page-paper: #faf4e6;
                               --page-filter: sepia(.32) saturate(.88) brightness(.99) contrast(1.02); }
-body[data-page="night"]     { --page-bg: #0b0b0d; --page-fg: #c9c6c0;
+body[data-page="night"]     { --page-bg: #08080a; --page-fg: #c9c6c0; --page-paper: #101013;
                               --page-filter: invert(.92) hue-rotate(180deg) contrast(.92) brightness(1.06); }
-body[data-page="solarized"] { --page-bg: #002b36; --page-fg: #93a1a1;
+body[data-page="solarized"] { --page-bg: #00212b; --page-fg: #93a1a1; --page-paper: #073642;
                               --page-filter: invert(.90) hue-rotate(175deg) sepia(.28) saturate(1.35) brightness(1.02); }
-body[data-page="custom"]    { --page-filter: none; }
+body[data-page="custom"]    { --page-filter: none; --page-paper: var(--page-bg); }
 
 /* the filter rides on the bitmap only, never on the text layer or page furniture */
 .pg > canvas, .pg > img { filter: var(--page-filter, none); }
@@ -151,6 +177,31 @@ body.maximized .rz { display: none; }
 .wbtn.danger:hover svg { stroke: #fff; }
 
 #shell { height: calc(100% - var(--tb-h)); position: relative; }
+
+/* ---------------- fullscreen reading ----------------
+   Nothing on screen but the book. The chrome slides away rather than vanishing, and the
+   footer stays reachable by moving the pointer to the bottom edge. */
+body.fullscreen #titlebar {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 70;
+  transform: translateY(-100%); transition: transform .22s cubic-bezier(.2,.7,.3,1);
+}
+body.fullscreen #titlebar:hover,
+body.fullscreen #titlebar:focus-within { transform: none; }
+body.fullscreen #shell { height: 100%; }
+body.fullscreen #stage { inset: 0; }
+/* Footer layout = Hidden left a dead 32px band of page background at the bottom */
+body.no-footer #stage { inset: 0; }
+body.fullscreen #scrollbar {
+  transform: translateY(100%); transition: transform .22s cubic-bezier(.2,.7,.3,1);
+}
+body.fullscreen #scrollbar:hover { transform: none; }
+/* a thin hover target so the hidden chrome is discoverable at all */
+body.fullscreen #titlebar::after {
+  content: ''; position: absolute; left: 0; right: 0; top: 100%; height: 8px;
+}
+body.fullscreen #scrollbar::before {
+  content: ''; position: absolute; left: 0; right: 0; bottom: 100%; height: 8px;
+}
 
 /* ---------------- library ---------------- */
 #library { display: flex; height: 100%; }
@@ -213,7 +264,65 @@ body[data-view="reader"] #library { display: none; }
 .segb:hover { color: var(--fg); }
 .segb.on { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
 
-#grid { flex: 1; overflow-y: auto; overflow-x: hidden; padding: var(--edge); outline: none; min-height: 0; }
+/* one scroll surface for home + library, so the page reads as a single document */
+#scroller { flex: 1; overflow-y: auto; overflow-x: hidden; min-height: 0; outline: none; scroll-behavior: smooth; }
+#grid { padding: var(--s5) var(--s5) var(--s7); }
+
+/* ---------------- home ---------------- */
+#home { padding: var(--s6) var(--s5) 0; }
+.home-cols { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: var(--s7); }
+@media (max-width: 1180px) { .home-cols { grid-template-columns: minmax(0, 1fr); gap: var(--s6); } }
+
+.home-sec { min-width: 0; }
+.home-head { display: flex; align-items: baseline; gap: var(--s4); margin: 0 0 var(--s5); }
+.home-head h2 {
+  margin: 0; font-size: 19px; font-weight: 640; letter-spacing: -.015em;
+  color: var(--fg);
+}
+.home-link {
+  margin-left: auto; font-size: 12.5px; color: var(--fg-dim);
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 10px; border-radius: 999px; transition: background .16s, color .16s;
+}
+.home-link span { font-size: 15px; line-height: 1; transition: transform .18s cubic-bezier(.2,.7,.3,1); }
+.home-link:hover { background: var(--bg-3); color: var(--fg); }
+.home-link:hover span { transform: translateX(3px); }
+
+/* the most recent book gets real presence; the rest are a quiet grid beside it */
+.recent-lay { display: grid; grid-template-columns: minmax(150px, 218px) minmax(0, 1fr); gap: var(--s6); align-items: start; }
+@media (max-width: 760px) { .recent-lay { grid-template-columns: minmax(0, 1fr); } }
+
+.mini-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: var(--s5) var(--s4); }
+.mini-grid.fav { grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); }
+
+/* hero card */
+.hero { cursor: pointer; }
+.hero .art {
+  position: relative; aspect-ratio: 2 / 3; border-radius: var(--r3); overflow: hidden;
+  background: var(--bg-3); box-shadow: var(--lift-2); display: grid; place-items: center;
+  transition: transform .28s cubic-bezier(.2,.7,.3,1), box-shadow .28s;
+}
+.hero:hover .art { transform: translateY(-3px) scale(1.008); box-shadow: var(--lift-3); }
+.hero .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.hero .art .ph { font-size: 12px; color: var(--fg-faint); text-align: center; padding: 14px; line-height: 1.4; }
+.hero .meta { margin-top: var(--s4); }
+.hero .meta .t { font-size: 14px; font-weight: 600; line-height: 1.35; letter-spacing: -.01em; }
+.hero .meta .a { font-size: 12px; color: var(--fg-faint); margin-top: 2px; }
+.hero .resume {
+  margin-top: var(--s4); display: inline-flex; align-items: center; gap: 7px;
+  height: 32px; padding: 0 15px; border-radius: 999px;
+  background: var(--accent); color: var(--accent-fg); font-size: 12.5px; font-weight: 600;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 34%, transparent);
+  transition: filter .16s, transform .16s;
+}
+.hero .resume:hover { filter: brightness(1.06); transform: translateY(-1px); }
+
+.home-rule {
+  height: 1px; margin: var(--s7) var(--s5) 0;
+  background: linear-gradient(90deg, transparent, var(--line) 12%, var(--line) 88%, transparent);
+}
+
+#home-empty { padding: var(--s5) 0; color: var(--fg-faint); font-size: 12.5px; }
 
 /* ---------------- compact list view ---------------- */
 .rows { display: flex; flex-direction: column; gap: 2px; max-width: 1180px; }
@@ -246,22 +355,38 @@ body[data-view="reader"] #library { display: none; }
 
 .tile { cursor: pointer; position: relative; }
 .tile .art {
-  position: relative; aspect-ratio: 2 / 3; border-radius: 7px; overflow: hidden;
-  background: var(--bg-3); box-shadow: var(--shadow); display: grid; place-items: center;
+  position: relative; aspect-ratio: 2 / 3; border-radius: var(--r2); overflow: hidden;
+  background: var(--bg-3); box-shadow: var(--lift-1); display: grid; place-items: center;
+  transition: transform var(--slow) var(--ease), box-shadow var(--slow) var(--ease);
 }
+.tile:hover .art { transform: translateY(-2px); box-shadow: var(--lift-2); }
+.tile.mini .art { border-radius: var(--r2); }
 .tile .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .tile .art .ph { font-size: 10.5px; color: var(--fg-faint); text-align: center; padding: 8px; line-height: 1.35; }
-.tile:hover .art { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .tile .badge {
   position: absolute; top: 6px; right: 6px; padding: 1px 5px; border-radius: 4px;
   background: rgba(0,0,0,.68); color: #fff; font-size: 9.5px; letter-spacing: .04em; text-transform: uppercase;
 }
-.tile .fav { position: absolute; top: 5px; left: 6px; color: #f5c451; font-size: 13px; text-shadow: 0 1px 3px rgba(0,0,0,.6); }
-.tile .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255,255,255,.14); }
-.tile .bar i { display: block; height: 100%; background: var(--accent); }
+.fav-btn {
+  position: absolute; top: 6px; left: 6px; z-index: 2;
+  width: 26px; height: 26px; border-radius: 50%; font-size: 14px; line-height: 1;
+  display: grid; place-items: center; color: #fff;
+  background: rgba(18,18,22,.52);
+  -webkit-backdrop-filter: blur(10px) saturate(150%);
+  backdrop-filter: blur(10px) saturate(150%);
+  border: 1px solid rgba(255,255,255,.16);
+  opacity: 0; transform: scale(.86);
+  transition: opacity var(--fast), transform var(--fast) var(--ease), color var(--fast);
+}
+.tile:hover .fav-btn, .hero:hover .fav-btn, .fav-btn:focus-visible { opacity: 1; transform: none; }
+.fav-btn.on { opacity: 1; transform: none; color: #FFC53D; }
+.fav-btn:hover { color: #FFC53D; transform: scale(1.1); }
+
+
 .tile .done { position: absolute; inset: 0; background: rgba(0,0,0,.35); display: grid; place-items: center; color: #fff; font-size: 20px; }
-.tile .t { margin-top: 6px; font-size: 12px; line-height: 1.3; max-height: 2.6em; overflow: hidden; }
-.tile .a { color: var(--fg-faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .t { margin-top: var(--s3); font-size: 12.5px; line-height: 1.35; max-height: 2.7em; overflow: hidden; letter-spacing: -.005em; }
+.tile .a { color: var(--fg-faint); font-size: 11.5px; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile.missing .art { opacity: .4; }
 
 #empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 10px; text-align: center; padding: 40px; }
@@ -272,6 +397,7 @@ body[data-view="reader"] #library { display: none; }
 #reader { display: none; height: 100%; position: relative; }
 body[data-view="reader"] #reader { display: block; }
 
+/* the stage clears the footer, but only while the footer exists (see body.no-footer) */
 #stage { position: absolute; inset: 0 0 32px 0; background: var(--page-bg); overflow: hidden; outline: none; }
 body.pane-open #stage { right: 288px; }
 
@@ -286,7 +412,15 @@ body.pane-open #stage { right: 288px; }
 #pages[data-mode="cont-v"] { display: flex; flex-direction: column; align-items: center; gap: var(--gap, 12px); padding: var(--edge, 16px); }
 /* continuous horizontal: the Comics++ feel — one scrolling row, momentum left/right */
 #pages[data-mode="cont-h"] { display: flex; flex-direction: row; align-items: center; gap: var(--gap, 12px); padding: var(--edge, 16px); }
-#pages[data-rtl="1"][data-mode="cont-h"] { flex-direction: row-reverse; }
+/* Right-to-left. flex-direction: row-reverse looks correct but overflows to the LEFT, and
+   Chromium does not expose leftward overflow as positive scrollLeft — measured max scroll was
+   literally 0, so no page past the first was reachable. `direction: rtl` on the scroll
+   container is the real mechanism: the browser flips the axis and gives proper RTL scroll
+   semantics (scrollLeft runs 0 -> -max in Chromium), so the content is actually scrollable. */
+#surface[data-rtl="1"] { direction: rtl; }
+#pages[data-rtl="1"] { direction: rtl; }
+/* page content itself stays LTR — only the page ORDER reverses */
+#pages[data-rtl="1"] > .pg { direction: ltr; }
 /* paged: one spread at a time. It still has to scroll — at fit-width a portrait page is
    taller than the viewport. Vertical auto margins centre the spread when it does fit,
    without the flex-centring clip that `align-items: center` causes when it doesn't. */
@@ -295,11 +429,10 @@ body.pane-open #stage { right: 288px; }
   gap: 2px; padding: var(--edge, 16px);
 }
 #pages[data-mode="paged"] .pg { margin-top: auto; margin-bottom: auto; }
-#pages[data-rtl="1"][data-mode="paged"] { flex-direction: row-reverse; }
+
 
 /* carries the scrollable extent while #pages is only visually scaled */
 #spacer { position: absolute; top: 0; left: 0; width: 1px; height: 1px; pointer-events: none; }
-#surface[data-rtl="1"][data-mode="paged"] { flex-direction: row-reverse; }
 
 /* Page size is derived, not assigned. --w0/--h0 are the page's box at zoom 1 (set once when
    the book is laid out); --z lives on #surface. Zooming is therefore ONE property write on the
@@ -307,7 +440,10 @@ body.pane-open #stage { right: 288px; }
    layout read/write, which is what made pinch-zoom crawl on a 350-page book. */
 #surface { --z: 1; }
 .pg {
-  position: relative; flex: none; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.4);
+  /* was hardcoded #fff, so an unloaded page flashed a white rectangle in Night/Solarized and
+     the page element itself ignored the chosen page theme entirely */
+  position: relative; flex: none; background: var(--page-paper, #fff);
+  box-shadow: 0 1px 8px rgba(0,0,0,.4);
   width: calc(var(--w0, 600) * var(--z, 1) * 1px);
   height: calc(var(--h0, 900) * var(--z, 1) * 1px);
 }
@@ -317,7 +453,7 @@ body.pane-open #stage { right: 288px; }
    scrollbar never jumps and scroll position survives rasterisation */
 .pg.pending::after {
   content: ""; position: absolute; inset: 0;
-  background: linear-gradient(100deg, rgba(125,125,135,.10) 30%, rgba(125,125,135,.20) 50%, rgba(125,125,135,.10) 70%);
+  background: linear-gradient(100deg, rgba(128,128,140,.09) 30%, rgba(128,128,140,.22) 50%, rgba(128,128,140,.09) 70%);
   background-size: 220% 100%; animation: sweep 1.1s linear infinite;
 }
 @keyframes sweep { from { background-position: 120% 0; } to { background-position: -120% 0; } }
@@ -369,10 +505,12 @@ body.pane-open #stage { right: 288px; }
   box-shadow: var(--glass-shadow); pointer-events: none; z-index: 25;
 }
 
-#loading { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; color: var(--fg-dim); background: var(--page-bg); }
-.spin { width: 26px; height: 26px; border: 2.5px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: sp .8s linear infinite; }
+#loading { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px;
+  color: var(--page-fg); opacity: .82; background: var(--page-bg); }
+.spin { width: 26px; height: 26px; border: 2.5px solid color-mix(in srgb, var(--page-fg) 22%, transparent); border-top-color: var(--accent); border-radius: 50%; animation: sp .8s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }
-#reader-error { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 40px; text-align: center; color: var(--fg-dim); }
+#reader-error { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 10px;
+  padding: 48px; text-align: center; color: var(--page-fg); background: var(--page-bg); line-height: 1.6; }
 
 /* ---------------- history-marker scrollbar ---------------- */
 #scrollbar {
@@ -508,3 +646,113 @@ body.pane-open #scrollbar { right: 288px; }
   box-shadow: var(--glass-shadow); z-index: 9500;
 }
 #toast[hidden] { display: none; }
+
+
+/* ---------------- progress row (below the cover, not over it) ---------------- */
+.prog { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s3); }
+.prog-t { flex: 1; height: 3px; border-radius: 3px; background: var(--bg-3); overflow: hidden; }
+.prog-t i { display: block; height: 100%; border-radius: 3px; background: var(--accent);
+  transition: width var(--slow) var(--ease); }
+.prog-t i.done { background: color-mix(in srgb, var(--accent) 45%, var(--fg-faint)); }
+.prog-l { font-size: 10.5px; color: var(--fg-faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tile.mini .prog-l { display: none; }
+.tile.mini .prog { margin-top: var(--s2); }
+
+/* ---------------- breathing room ---------------- */
+.tiles { gap: var(--s6) var(--s5); }
+#lib-bar { padding: var(--s4) var(--edge); gap: var(--s4); }
+.side-head { padding: var(--edge) var(--edge) var(--s4); }
+#nav { padding: 0 var(--s4); gap: var(--s1); }
+.nav-item { height: 32px; padding: 0 var(--s4); border-radius: var(--r2); font-size: 13px; }
+.side-label { padding: var(--s6) var(--edge) var(--s3); }
+#roots { padding: 0 var(--s4); }
+.root { height: 30px; padding: 0 var(--s4); border-radius: var(--r2); }
+.side-foot { padding: var(--s4) var(--edge) var(--edge); gap: var(--s3); }
+.ghost { height: 32px; border-radius: var(--r2); }
+.modal-body { padding: var(--s5) var(--s6) var(--s6); }
+.row { padding: var(--s3) 0; gap: var(--s4); }
+.sec { margin: var(--s6) 0 var(--s3); }
+.pane-body { padding: var(--s4); }
+#search { height: 32px; padding: 0 var(--s4); border-radius: var(--r2); }
+.seg { border-radius: var(--r2); }
+
+/* ================= premium polish =================
+   Layered glass, one motion curve, an accent that marks state rather than shouting. */
+
+/* the library toolbar floats over the scrolling content instead of sitting on a slab */
+#lib-bar {
+  position: sticky; top: 0; z-index: 30;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-bottom: 1px solid var(--glass-line);
+}
+
+/* sidebar: a quieter surface than the content, with a hairline rather than a hard border */
+#side {
+  background: color-mix(in srgb, var(--bg-2) 82%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  backdrop-filter: blur(20px) saturate(140%);
+  border-right: 1px solid var(--glass-line);
+}
+
+/* active nav reads as a selected surface with an accent marker, not a block of orange */
+.nav-item, .root { position: relative; transition: background var(--fast), color var(--fast); }
+.nav-item.active, .root.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--fg); font-weight: 600;
+}
+.nav-item.active::before, .root.active::before {
+  content: ''; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+  width: 3px; height: 16px; border-radius: 0 3px 3px 0; background: var(--accent);
+}
+.nav-item.active .cnt { color: var(--accent); }
+
+/* segmented control: the thumb slides rather than blinking */
+.segb { transition: background var(--fast) var(--ease), color var(--fast); }
+.segb.on { box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 40%, transparent); }
+
+/* controls settle into the surface, and focus is visible without being loud */
+.sel select, .row select, .row input[type=text], .row input[type=number], #search {
+  transition: border-color var(--fast), background var(--fast), box-shadow var(--fast);
+}
+.sel select:focus-visible, .row select:focus-visible, #search:focus-visible,
+.ghost:focus-visible, .tbtn:focus-visible, .segb:focus-visible, .home-link:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+/* primary action gets the accent glow; ghosts stay quiet until hovered */
+.primary {
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 32%, transparent);
+  transition: filter var(--fast), transform var(--fast);
+}
+.primary:hover { filter: brightness(1.06); transform: translateY(-1px); }
+.ghost { transition: background var(--fast), color var(--fast), transform var(--fast); }
+.ghost:hover { transform: translateY(-1px); }
+
+/* group headings: quieter, with room above them */
+.group-h {
+  margin: var(--s7) var(--s1) var(--s5); font-size: 11px; font-weight: 600;
+  letter-spacing: .08em; color: var(--fg-faint);
+}
+.group-h:first-child { margin-top: 0; }
+
+/* type hierarchy in the library bar */
+#lib-count { font-size: 12.5px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+
+/* reader chrome: the footer scrubber gets a proper hit area and a softer track */
+#sb-track { height: 4px; border-radius: 4px; transition: height var(--fast) var(--ease); }
+#scrollbar:hover #sb-track { height: 7px; }
+#sb-progress { border-radius: 4px; }
+#sb-thumb { box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+
+/* side pane tabs */
+.ptab { transition: background var(--fast), color var(--fast); }
+.ptab.active { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+/* respect a reduced-motion preference rather than animating regardless */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; }
+  #scroller { scroll-behavior: auto; }
+}
