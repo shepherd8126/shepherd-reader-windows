@@ -395,15 +395,39 @@ function migrateStaleOverrides() {
 
 /* ============================ library view ============================ */
 
-function applySidebar() {
-  $('side').classList.toggle('hidden', !S.sideOpen);
+/* Two-step so the expensive part happens once instead of every frame.
+ *
+ * Closing: slide the panel out on the compositor, then collapse the layout gap when the
+ * transition ends — the single reflow lands while the panel is already off-screen.
+ * Opening: collapse the gap first (one reflow, behind the panel's own position), then slide in.
+ */
+let sideAnim = null;
+
+function applySidebar(animate) {
+  const side = $('side');
+  const lib2 = $('library');
+  clearTimeout(sideAnim);
   $('btn-side').classList.toggle('on', !!S.sideOpen);
+
+  if (!animate) {
+    side.classList.toggle('hidden', !S.sideOpen);
+    lib2.classList.toggle('side-closed', !S.sideOpen);
+    return;
+  }
+
+  if (S.sideOpen) {
+    lib2.classList.remove('side-closed');       // reclaim layout now
+    requestAnimationFrame(() => side.classList.remove('hidden'));
+  } else {
+    side.classList.add('hidden');               // slide out first
+    sideAnim = setTimeout(() => lib2.classList.add('side-closed'), 280);
+  }
 }
 
 function toggleSidebar() {
   S.sideOpen = !S.sideOpen;
   saveSettings();
-  applySidebar();
+  applySidebar(true);
 }
 
 function applyLibView() {
@@ -929,7 +953,10 @@ function tile(b) {
 
   if (b.status === 2) {
     const d = document.createElement('div');
-    d.className = 'done'; d.textContent = '✓';
+    // NOT `.done` — progressRow's fill <i> also uses that name, and `.tile .done` matched it as
+    // a descendant, so a finished book's progress bar was being painted as a 153px-wide ellipse
+    // across the top of its cover.
+    d.className = 'done-badge'; d.textContent = '✓';
     d.title = 'Finished';
     art.appendChild(d);
   }
@@ -1597,6 +1624,7 @@ async function openBook(id) {
   // keep the local copy in step with the server's Unread -> InProgress promotion, so the next
   // progress save cannot send a stale status back
   if (b.status === 0) b.status = 1;
+  b.lastRead = Date.now();          // so this book is at the head of Continue reading on return
   api.post('/api/book/opened?id=' + encodeURIComponent(id)).catch(() => {});
   loadAnnots(id);
 
@@ -2514,8 +2542,12 @@ function saveProgress(now) {
    *
    * Only send status when this client is the one deciding it, and derive it from the position
    * rather than echoing a value we may not own. */
+  // Keep the LOCAL copy in step, not just the server's. "Continue reading" sorts on lastRead,
+  // and this only ever set it in the patch — so the in-memory book kept whatever timestamp it
+  // had at load and the home row never reordered until the app was restarted.
+  b.lastRead = Date.now();
   const patch = { currentPage: b.currentPage, scrollX: b.scrollX, scrollY: b.scrollY,
-                  progress: b.progress, lastRead: Date.now() };
+                  progress: b.progress, lastRead: b.lastRead };
 
   // A one-page PDF or single-image CBZ is 100% read the instant it opens, which used to file it
   // as Finished before the user had looked at it — and it could then never be un-finished.

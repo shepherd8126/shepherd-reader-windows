@@ -216,11 +216,17 @@ body[data-view="reader"] #library { display: none; }
 #side {
   width: var(--side-w, 232px); flex: none; border-right: 1px solid var(--line);
   background: var(--bg-2); display: flex; flex-direction: column; min-height: 0;
-  transition: margin-left .26s cubic-bezier(.2,.7,.3,1);
+  /* transform, not margin-left: a margin animation re-runs flex layout every frame, which
+     resizes #grid-wrap and relayouts the whole tile grid 60 times a second. transform is
+     compositor-only. The grid's width change happens once, on toggle, not per frame. */
+  transform: translateX(0);
+  transition: transform var(--slow) var(--ease);
+  will-change: transform;
+  contain: layout paint;
 }
-/* same mechanism as Shepherd MD: slide out by its own width rather than display:none,
-   so the transition can animate and the grid reflows into the space */
-#side.hidden { margin-left: calc(-1 * var(--side-w, 232px)); pointer-events: none; }
+#side.hidden { transform: translateX(calc(-1 * var(--side-w, 232px))); pointer-events: none; }
+/* the content reclaims the space in a single reflow, hidden behind the sliding panel */
+#library.side-closed #side { margin-left: calc(-1 * var(--side-w, 232px)); }
 #side-scrim { position: absolute; inset: 0; z-index: 40; background: transparent; }
 .side-head { padding: var(--edge) var(--edge) 10px; }
 #search {
@@ -312,7 +318,12 @@ body[data-view="reader"] #library { display: none; }
 .hero .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .hero .art .ph { font-size: 12px; color: var(--fg-faint); text-align: center; padding: 14px; line-height: 1.4; }
 .hero .meta { margin-top: var(--s4); }
-.hero .meta .t { font-size: 14px; font-weight: 600; line-height: 1.35; letter-spacing: -.01em; }
+/* The clamp is explicit here because the tile text rules are scoped to `.tile > .t`; the hero used
+   to pick this up by inheriting them as a descendant. */
+.hero .meta .t {
+  font-size: 14px; font-weight: 600; line-height: 1.35; letter-spacing: -.01em;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
 .hero .meta .a { font-size: 12px; color: var(--fg-faint); margin-top: 2px; }
 .hero .resume {
   margin-top: var(--s4); display: inline-flex; align-items: center; gap: 7px;
@@ -392,7 +403,7 @@ body[data-view="reader"] #library { display: none; }
 
 /* A corner badge, not a full-cover scrim. Dimming the whole artwork by 35% made finished books
    look like they had failed to load — which is exactly how they were reported. */
-.tile .done {
+.tile .done-badge, .hero .done-badge {
   position: absolute; top: 6px; right: 6px; z-index: 2;
   width: 22px; height: 22px; border-radius: 50%;
   display: grid; place-items: center; font-size: 12px; line-height: 1;
@@ -400,9 +411,9 @@ body[data-view="reader"] #library { display: none; }
   border: 1px solid rgba(255,255,255,.22);
   box-shadow: 0 1px 4px rgba(0,0,0,.4);
 }
-/* the format badge moves aside when a finished badge is present */
-.tile .done ~ .badge, .tile .badge { top: 6px; right: 6px; }
-.tile .done + .badge, .art:has(.done) .badge { right: 32px; }
+/* the format badge steps aside when a finished badge is present */
+.tile .badge { top: 6px; right: 6px; }
+.art:has(.done-badge) .badge { right: 32px; }
 
 /* a legible placeholder: readable title on a neutral card until the cover arrives, rather than
    a saturated dominant-colour block that reads as a broken image */
@@ -414,16 +425,55 @@ body[data-view="reader"] #library { display: none; }
 }
 /* Fixed rhythm so the progress row lands at the same offset on every tile. It used to sit
    directly after the title, so a one-line title put it 17px higher than a two-line one and the
-   bars marched up and down across the grid. */
-.tile { display: grid; grid-template-rows: auto 2.7em 1.15em auto; }
-.tile .t {
-  margin-top: var(--s3); font-size: 12.5px; line-height: 1.35;
-  height: 2.7em; overflow: hidden; letter-spacing: -.005em;
+   bars marched up and down across the grid.
+   What locks the rhythm is the fixed height on .t (two clamped lines) and .a (one line) below —
+   NOT the row tracks, which are deliberately auto. Sizing the tracks explicitly was wrong twice
+   over: `2.7em` resolved against .tile's 13px while .t's own `2.7em` resolved against its 12.5px,
+   and .t's margin-top fell outside its track — so every two-line title overflowed its row and the
+   author line was painted 7px on top of it. */
+.tile {
+  /* One source of truth for the text rhythm. The tracks are DEFINITE, not auto: with 1,957 tiles
+     in a single grid, auto tracks force every tile's text to be re-measured on any width change
+     and the sidebar animation drops ~16 frames. The children fill their track with height:100%
+     rather than declaring a height of their own, so track and element can never disagree — the
+     bug this replaces was a `2.7em` track resolving against .tile's 13px while the title's own
+     `2.7em` resolved against its 12.5px, with the title's margin falling outside the track too. */
+  --t-fs: 12.5px; --t-lh: 1.35;              /* title: two clamped lines */
+  --a-fs: 11.5px;                            /* author: one line */
+  --t-h: calc(var(--t-fs) * var(--t-lh) * 2);
+  --a-h: calc(var(--a-fs) * 1.15);
+  --row-gap: var(--s3);
+  --p-h: 16px;                               /* progress label line box, see .prog-l */
+  display: grid;
+  grid-template-rows:
+    auto
+    calc(var(--t-h) + var(--row-gap))
+    var(--a-h)
+    calc(var(--p-h) + var(--row-gap));
+  /* Skip layout and paint for tiles that are off-screen. With 1,957 of them in one CSS grid,
+     any change to the grid's width forced a full relayout of every tile — which is what made
+     opening the sidebar stutter the whole window. contain-intrinsic-size keeps the scrollbar
+     honest for the ones being skipped; `auto` remembers each tile's real size once measured. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 300px;
+}
+/* Scoped to direct children: the hero card is `hero tile`, and its title/author live one level
+   deeper inside .meta, so an unscoped `.tile .t` would size the hero's text against a tile track. */
+.tile > .t {
+  box-sizing: border-box; height: 100%; padding-top: var(--row-gap); margin-top: 0;
+  font-size: var(--t-fs); line-height: var(--t-lh); overflow: hidden; letter-spacing: -.005em;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }
-.tile .a { color: var(--fg-faint); font-size: 11.5px; height: 1.15em; line-height: 1.15em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile > .a {
+  box-sizing: border-box; height: 100%; color: var(--fg-faint); font-size: var(--a-fs);
+  line-height: 1.15; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tile > .prog { box-sizing: border-box; height: 100%; padding-top: var(--row-gap); margin-top: 0; }
 /* mini cards carry no text, so they only need the art + progress rows */
-.tile.mini { grid-template-rows: auto auto; }
+/* Definite here too, for the same reason: `height: 100%` cannot resolve against an `auto` track, so
+   the row fell back to a content height that overshot the tile box. Track = bar + gap. */
+.tile.mini { grid-template-rows: auto calc(3px + var(--s2)); }
+.tile.mini > .prog { height: 100%; padding-top: var(--s2); margin-top: 0; }
 .hero { display: grid; grid-template-rows: auto auto auto; }
 .tile.missing .art { opacity: .4; }
 
@@ -712,10 +762,20 @@ body.pane-open #scrollbar { right: 288px; }
 .prog-t { flex: 1; height: 3px; border-radius: 3px; background: var(--bg-3); overflow: hidden; }
 .prog-t i { display: block; height: 100%; border-radius: 3px; background: var(--accent);
   transition: width var(--slow) var(--ease); }
-.prog-t i.done { background: color-mix(in srgb, var(--accent) 45%, var(--fg-faint)); }
-.prog-l { font-size: 10.5px; color: var(--fg-faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* scoped to the track, so nothing else in a tile can ever match plain `.done` again */
+.prog-t > i.done { background: color-mix(in srgb, var(--accent) 45%, var(--fg-faint)); }
+/* An explicit height so the row keeps its line box even when the label is empty (unread books with
+   no page count yet). Without it .prog collapsed from 15.75px to the 3px track, which put the bar
+   6.4px higher on those tiles and made the whole grid's progress bars sit at two different heights.
+   Fixed px, not em: .prog inherits 13px while the label renders at 10.5px, and sizing one against
+   the other is what broke the title row. */
+.prog-l {
+  font-size: 10.5px; color: var(--fg-faint); font-variant-numeric: tabular-nums;
+  white-space: nowrap; height: 16px; line-height: 16px;
+}
 .tile.mini .prog-l { display: none; }
-.tile.mini .prog { margin-top: var(--s2); }
+/* No margin here: the mini tile's second track already carries the gap as padding. Leaving a margin
+   on top of a definite track pushed the bar past the tile's own box, so it painted ~4px outside. */
 
 /* ---------------- breathing room ---------------- */
 .tiles { gap: var(--s6) var(--s5); }
@@ -837,4 +897,58 @@ body.pane-open #scrollbar { right: 288px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; }
   #scroller { scroll-behavior: auto; }
+}
+
+/* ================= motion =================
+   One curve, three speeds, applied where a change of state would otherwise snap. Deliberately
+   limited to compositor-friendly properties (transform / opacity / colour) so none of this can
+   cost layout — the sidebar lag was a lesson in what animating geometry does to a 1,957-item grid. */
+
+:root { --xfast: .12s; }
+
+/* interactive surfaces settle rather than jump */
+.tbtn, .wbtn, .segb, .ghost, .primary, .nav-item, .root, .az, .ptab,
+.home-link, .fav-btn, .toc-i, .mk-row, .pt, .pl, .sw, #folder-mode, #search {
+  transition:
+    background-color var(--fast) var(--ease),
+    color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease),
+    box-shadow var(--fast) var(--ease),
+    transform var(--fast) var(--ease),
+    opacity var(--fast) var(--ease);
+}
+.tbtn:active, .wbtn:active, .segb:active, .ghost:active, .az:active, .ptab:active { transform: scale(.94); }
+.primary:active, .home-link:active { transform: scale(.97); }
+
+/* cards lift on approach and press in on click */
+.tile .art, .hero .art { transition: transform var(--slow) var(--ease), box-shadow var(--slow) var(--ease); }
+.tile:active .art, .hero:active .art { transform: scale(.985); }
+
+/* content arriving: covers and pages fade in instead of popping */
+.tile .art img, .hero .art img, .row-i .thumb-s { animation: fadeIn .34s var(--ease) both; }
+.pg > canvas, .pg > img { animation: fadeIn .22s var(--ease) both; }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+/* view changes */
+#home, #grid { animation: riseIn .3s var(--ease) both; }
+@keyframes riseIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* the side pane slides rather than appearing */
+#tocpane { transition: transform var(--slow) var(--ease), opacity var(--fast) var(--ease); }
+#tocpane[hidden] { display: flex !important; transform: translateX(100%); opacity: 0; pointer-events: none; }
+
+/* toast + zoom badge */
+#toast, #zoom-badge { animation: popIn .2s var(--ease) both; }
+@keyframes popIn { from { opacity: 0; transform: translate(-50%, 6px) scale(.96); }
+                   to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
+
+/* theme changes sweep instead of flicking */
+body, #titlebar, #side, #lib-bar, #scrollbar, #modal-card, #tocpane, .pg {
+  transition: background-color var(--slow) var(--ease), color var(--slow) var(--ease),
+              border-color var(--slow) var(--ease);
+}
+
+/* honour the OS preference — this whole block is decoration */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; }
 }
