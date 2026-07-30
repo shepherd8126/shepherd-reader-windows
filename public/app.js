@@ -1305,17 +1305,17 @@ function wireReader() {
     }
     // In a horizontal row a vertical two-finger scroll drives the row — unless zoom has made
     // the page taller than the viewport, in which case the vertical axis belongs to the page.
-    if (cur.mode === 'cont-h' && Math.abs(dy) > Math.abs(dx) &&
-        surface.scrollHeight - surface.clientHeight <= 2) {
+    if (cur.mode === 'cont-h' && Math.abs(dy) > Math.abs(dx) && !canScrollY()) {
       smoothBy(dy, 0);
       e.preventDefault();
       return;
     }
     // Paged modes hold only the current spread, so scrolling can never reach the next page on
     // its own. Walk down the page, then flip at the edge — which is what makes the touchpad
-    // able to move through a book without touching the arrow keys.
-    if (cur.mode === 'paged' && Math.abs(dy) >= Math.abs(dx)) {
-      wheelPaged(dy);
+    // able to move through a book without touching the arrow keys. Route the DOMINANT axis:
+    // a horizontal swipe used to fall through and push against zero horizontal extent.
+    if (cur.mode === 'paged') {
+      wheelPaged(Math.abs(dx) > Math.abs(dy) ? dx : dy);
       e.preventDefault();
       return;
     }
@@ -1519,15 +1519,30 @@ async function buildPages() {
 
 // The stage size and fit mode are the same for every page in a sweep, so read them once and
 // pass the result down. Reading layout per page inside a write loop is what caused the thrash.
+/* The space actually available to a page must come from the SAME number the layout spends.
+ *
+ * This subtracted the inter-page gap (12px) while #pages reserves the outer edge inset
+ * (--edge, 22px) — a 20px shortfall. Consequences were much larger than the number suggests:
+ * fit-height/width/page never truly fit, which left ~20px of phantom vertical scroll, and every
+ * "is this page taller than the viewport, i.e. am I zoomed in?" test read that slack as a zoomed
+ * page. That silently killed the signature gesture (a vertical two-finger swipe driving the
+ * horizontal row) and burned the first flick in every paged mode. Read the real padding.
+ */
 function fitContext() {
+  const pad = parseFloat(getComputedStyle(pages).paddingTop) || 0;
   return {
-    availW: Math.max(80, stage.clientWidth - opt('gap') * 2),
-    availH: Math.max(80, stage.clientHeight - opt('gap') * 2),
+    availW: Math.max(80, stage.clientWidth - pad * 2),
+    availH: Math.max(80, stage.clientHeight - pad * 2),
     cols: cur.mode === 'paged' ? perScreen() : 1,
     fit: opt('fitMode'),
     mode: cur.mode,
   };
 }
+
+// Sub-pixel rounding means a perfectly fitted page can still report 1-3px of scroll range, so
+// "does this axis actually scroll" needs a tolerance rather than an exact zero.
+const FIT_SLACK = 4;
+function canScrollY() { return surface.scrollHeight - surface.clientHeight > FIT_SLACK; }
 
 /* The page's box at zoom 1. Zoom is applied by CSS via --z, never baked in here.
  *
@@ -1805,6 +1820,7 @@ function renderPagedSlots() {
   }
   // the cover in twoCover mode occupies its spread alone
   const shown = (pm === 'twoCover' && start === 0) ? 1 : n;
+  cur.pagedCount = shown;                 // so step()/wheelPaged advance by the real spread size
   for (let k = 0; k < shown; k++) {
     const i = start + k;
     if (i >= cur.count) {
@@ -1818,6 +1834,10 @@ function renderPagedSlots() {
     pages.appendChild(cur.pages[i].el);
   }
   cur.pagedStart = start;
+  // Keep the index consistent with what is on screen: cur.page is always the FIRST page of the
+  // visible spread. Without this, stepping off the twoCover cover left cur.page one ahead of the
+  // spread actually rendered, so the readout and progress disagreed with the pages.
+  if (cur.page !== start) cur.page = start;
 }
 
 /* ---- the preload window: load inside it, release outside it ---- */
@@ -2091,6 +2111,7 @@ function step(dir) {
   // but at fit-height in a horizontal row a page is only a third of the viewport wide, so one
   // press skipped three or four of them.
   const horiz = cur.mode === 'cont-h';
+  if (cur.mode === 'paged') { gotoPage(cur.page + dir * spreadSize(), true); return; }
   const target = Math.max(0, Math.min(liveCount() - 1, cur.page + dir));
   const el = cur.pages[target] && cur.pages[target].el;
   if (el) { glideToPage(target); return; }
@@ -2116,20 +2137,31 @@ function glideToPage(i) {
  * only happens once the edge is actually reached, and then not again until a short cooldown
  * passes — otherwise a single trackpad flick (which fires dozens of events) would tear through
  * five pages at once. */
-let flipAt = 0;
-function wheelPaged(dy) {
-  const dir = dy > 0 ? 1 : -1;
+let flipAccum = 0;
+const FLIP_THRESHOLD = 110;     // px of wheel travel at the edge before the page turns
+
+function wheelPaged(d) {
+  const dir = d > 0 ? 1 : -1;
   const max = surface.scrollHeight - surface.clientHeight;
-  if (max > 2) {
-    const atEdge = dir > 0 ? surface.scrollTop >= max - 2 : surface.scrollTop <= 2;
-    if (!atEdge) { smoothBy(0, dy); return; }
+  if (max > FIT_SLACK) {
+    // compare against where the glide is HEADING, not where it currently is, or a press
+    // during momentum reads as 'not at the edge yet' and gets swallowed
+    const at = smooth.active ? smooth.y : surface.scrollTop;
+    const atEdge = dir > 0 ? at >= max - FIT_SLACK : at <= FIT_SLACK;
+    if (!atEdge) { flipAccum = 0; smoothBy(0, d); return; }
   }
-  const now = performance.now();
-  if (now - flipAt < 260) return;             // still the tail of the last flick
+  /* Accumulate travel rather than gating on a wall clock. A trackpad flick fires dozens of
+   * events: a timer either tore through several pages or threw away the tail of the flick and
+   * capped steady scrolling at ~4 pages/s. A distance threshold makes one flick one turn while
+   * still letting sustained scrolling keep turning. */
+  if (flipAccum !== 0 && Math.sign(flipAccum) !== dir) flipAccum = 0;   // direction reversed
+  flipAccum += d;
+  if (Math.abs(flipAccum) < FLIP_THRESHOLD) return;
+  flipAccum = 0;
+
   const from = cur.page;
-  gotoPage(cur.page + dir * perScreen(), true);
+  gotoPage(cur.page + dir * spreadSize(), true);
   if (cur.page === from) return;              // already at one end of the book
-  flipAt = now;
   // arrive at the edge you came from, so a long document reads continuously
   requestAnimationFrame(() => {
     smoothStop();
@@ -2138,27 +2170,40 @@ function wheelPaged(dy) {
   });
 }
 
+// How many pages the CURRENT spread holds. In twoCover the cover stands alone, so advancing by
+// perScreen() from it would jump straight past page 1.
+function spreadSize() {
+  if (cur.mode !== 'paged') return 1;
+  return cur.pagedCount || perScreen();
+}
+
 // In paged mode at fit-width a page is taller than the viewport, so PageDn/Space should walk
 // down the current page and only turn when they reach the bottom — turning immediately would
 // skip most of the page. Landing on a new spread starts it from the edge you arrived at.
 function scrollOrStep(dir) {
   if (cur.mode === 'paged') {
     const max = surface.scrollHeight - surface.clientHeight;
-    if (max > 2) {
+    if (max > FIT_SLACK) {
       // compare against where the glide is HEADING, not where it currently is, or a press
       // during momentum reads as 'not at the edge yet' and gets swallowed
       const at = smooth.active ? smooth.y : surface.scrollTop;
-      const atEdge = dir > 0 ? at >= max - 2 : at <= 2;
+      const atEdge = dir > 0 ? at >= max - FIT_SLACK : at <= FIT_SLACK;
       if (!atEdge) { smoothBy(0, dir * surface.clientHeight * 0.88); return; }
       const from = cur.page;
-      gotoPage(cur.page + dir * perScreen(), true);
+      gotoPage(cur.page + dir * spreadSize(), true);
       if (cur.page !== from) {
+        // stop the glide before writing scrollTop, or smoothTick eases straight back to its
+        // stale target and the keypress is undone
         requestAnimationFrame(() => {
+          smoothStop();
           surface.scrollTop = dir > 0 ? 0 : Math.max(0, surface.scrollHeight - surface.clientHeight);
+          smoothSync();
         });
       }
       return;
     }
+    step(dir);
+    return;
   }
   step(dir);
 }

@@ -417,10 +417,16 @@ body.pane-open #stage { right: 288px; }
    literally 0, so no page past the first was reachable. `direction: rtl` on the scroll
    container is the real mechanism: the browser flips the axis and gives proper RTL scroll
    semantics (scrollLeft runs 0 -> -max in Chromium), so the content is actually scrollable. */
-#surface[data-rtl="1"] { direction: rtl; }
-#pages[data-rtl="1"] { direction: rtl; }
+   Scoped to cont-h ONLY, and deliberately: the JS coordinate layer (rtlActive/getSX/setSX)
+   compensates for the flipped axis only in that mode. Applying direction:rtl in cont-v or
+   paged flipped the scroll origin while the JS still assumed LTR, so panning a zoomed page
+   sideways collapsed to one edge. */
+#surface[data-rtl="1"][data-mode="cont-h"] { direction: rtl; }
+#pages[data-rtl="1"][data-mode="cont-h"] { direction: rtl; }
 /* page content itself stays LTR — only the page ORDER reverses */
-#pages[data-rtl="1"] > .pg { direction: ltr; }
+#pages[data-rtl="1"][data-mode="cont-h"] > .pg { direction: ltr; }
+/* paged spreads have no horizontal scroll extent to break, so a plain order flip is safe */
+#pages[data-rtl="1"][data-mode="paged"] { flex-direction: row-reverse; }
 /* paged: one spread at a time. It still has to scroll — at fit-width a portrait page is
    taller than the viewport. Vertical auto margins centre the spread when it does fit,
    without the flex-centring clip that `align-items: center` causes when it doesn't. */
