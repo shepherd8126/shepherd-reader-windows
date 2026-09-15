@@ -66,7 +66,7 @@ foreach ($bad in 'library.json','settings.json','session.json','windowstate.txt'
   if (Test-Path (Join-Path $Stage $bad)) { throw "Payload contains '$bad' - refusing to build." }
 }
 $leak = Get-ChildItem $Stage -Recurse -File | Where-Object { $_.Length -lt 5MB } |
-        Select-String -Pattern 'Work Stuff', 'C:\\Shepherd\\Books' -SimpleMatch -List -ErrorAction SilentlyContinue
+        Select-String -Pattern 'Work Stuff', 'App Builds', 'C:\\Shepherd\\Books' -SimpleMatch -List -ErrorAction SilentlyContinue
 if ($leak) { throw "Payload leaks a local path: $($leak.Path)" }
 
 # --- 3. compile the installer ---
