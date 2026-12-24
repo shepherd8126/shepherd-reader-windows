@@ -1067,6 +1067,7 @@ async function loadCover(tileEl) {
      * were cached they could never recover. Same config as PdfSource.open. */
     const task = pdfjsLib.getDocument({
       url: '/api/pdf?id=' + encodeURIComponent(b.id),
+      isEvalSupported: false,   // a font in a PDF is never made into code (CVE-2024-4367, PDF.js before 4.2.67)
       disableRange: true, disableStream: false, disableAutoFetch: false,
     });
     task.onPassword = () => { try { task.destroy(); } catch (_) {} };
@@ -1265,6 +1266,7 @@ class PdfSource {
     // honours Range for correctness; nothing else depends on it.
     const task = pdfjsLib.getDocument({
       url: '/api/pdf?id=' + encodeURIComponent(book.id),
+      isEvalSupported: false,   // a font in a PDF is never made into code (CVE-2024-4367, PDF.js before 4.2.67)
       disableRange: true,
       disableStream: false,
       disableAutoFetch: false,
@@ -2886,22 +2888,37 @@ async function renderEpubChapter(i, el, slot) {
   if (slot.token !== cur.token || slot.gen !== slot.liveGen) return;
 
   const doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
-  const body = doc.body || doc.documentElement;
   const host2 = document.createElement('div');
   host2.className = 'epub-doc';
-  host2.innerHTML = body ? body.innerHTML : '';
-  rewriteEpubUrls(host2, ch.href);
+  host2.appendChild(cleanChapter(doc, ch.href));
   el.textContent = '';
   el.classList.remove('pending');
   el.appendChild(host2);
   scheduleMeasure();
 }
 
-// Resources inside an EPUB are relative to the chapter file; point them at the host API.
-function rewriteEpubUrls(root, chapterHref) {
+/* What a chapter may bring into the page. An EPUB is a small website, and this page is the one the engine answers, so a chapter is
+ * built again out of what a book needs to be read: these tags, these attributes, and nothing that runs, sends, or dresses the app.
+ * A tag that is not listed gives up its words and goes; one in EPUB_DROP goes whole. Shepherd's Library reads a chapter the same
+ * way (ui/src/lib/epub.ts). The policy the engine sends with the page is the second wall: whatever slipped through runs nothing. */
+const EPUB_TAGS = new Set(('a abbr address article aside b bdi bdo big blockquote br caption center cite code col colgroup dd del details dfn div dl dt em '
+  + 'figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img ins kbd li main mark nav ol p pre q rp rt ruby s samp section small span strong sub '
+  + 'summary sup table tbody td tfoot th thead time tr tt u ul var wbr').split(' '));
+const EPUB_MATH = new Set(('math menclose merror mfrac mi mmultiscripts mn mo mover mpadded mphantom mprescripts mroot mrow ms mspace msqrt mstyle msub '
+  + 'msubsup msup mtable mtd mtext mtr munder munderover none semantics').split(' '));
+const EPUB_DROP = new Set(('annotation annotation-xml applet audio base button canvas dialog embed form frame frameset head iframe input link meta noscript object '
+  + 'option script select style template textarea title video').split(' '));
+const EPUB_ATTR = new Set(['lang', 'dir', 'title', 'alt', 'width', 'height', 'colspan', 'rowspan', 'headers', 'scope', 'span', 'start', 'reversed', 'type', 'value',
+  'open', 'datetime', 'align', 'valign', 'display', 'mathvariant', 'stretchy', 'linethickness', 'columnalign', 'accent', 'fence', 'separator']);
+const EPUB_STYLE = ['text-align', 'text-indent', 'text-decoration', 'font-style', 'font-weight', 'font-variant', 'vertical-align', 'direction', 'white-space'];
+const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+function cleanChapter(doc, chapterHref) {
+  // Resources inside an EPUB are relative to the chapter file; they are asked of the host.
   const baseDir = chapterHref.includes('/') ? chapterHref.slice(0, chapterHref.lastIndexOf('/')) : '';
   const resolve = (h) => {
-    if (!h || /^(https?:|data:|mailto:|#)/i.test(h)) return null;
+    if (!h || /^([a-z][a-z0-9+.-]*:|#|\/\/)/i.test(h)) return null;
     const parts = baseDir ? baseDir.split('/') : [];
     for (const seg of h.split('#')[0].split('/')) {
       if (!seg || seg === '.') continue;
@@ -2910,23 +2927,62 @@ function rewriteEpubUrls(root, chapterHref) {
     }
     return parts.join('/');
   };
-  const idFor = encodeURIComponent(cur.book.id);
-  root.querySelectorAll('img[src], image').forEach((n) => {
-    const attr = n.hasAttribute('src') ? 'src' : 'xlink:href';
-    const v = n.getAttribute(attr) || n.getAttribute('href');
+  const picture = (href, alt) => {
+    const v = (href || '').trim();
+    const z = /^data:image\//i.test(v) ? null : resolve(v);
+    const img = document.createElement('img');
+    img.alt = alt || '';
+    if (z) img.src = '/api/epubres?id=' + encodeURIComponent(cur.book.id) + '&href=' + encodeURIComponent(z);
+    else if (/^data:image\//i.test(v)) img.src = v;
+    return img;
+  };
+  const drawing = (svg) => {
+    const alt = svg.querySelector('title') ? svg.querySelector('title').textContent.trim() : '';
+    const image = svg.querySelector('image');
+    // Calibre wraps a book's cover in a drawing that holds one picture; the picture is what was meant.
+    if (image) return picture(image.getAttributeNS(XLINK_NS, 'href') || image.getAttribute('href'), alt);
+    // Any other drawing is shown as a picture, and a drawing shown as a picture runs nothing and fetches nothing.
+    const img = document.createElement('img');
+    img.alt = alt;
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+    if (!/^[\d.]+(px|pt|em)?$/.test(svg.getAttribute('width') || '')) img.style.width = '100%';
+    return img;
+  };
+  const link = (a, v) => {
+    if (/^https?:/i.test(v)) { a.href = v; a.target = '_blank'; a.rel = 'noopener noreferrer'; return; }
     const z = resolve(v);
-    if (z) n.setAttribute('src', '/api/epubres?id=' + idFor + '&href=' + encodeURIComponent(z));
-  });
-  root.querySelectorAll('a[href]').forEach((a) => {
-    const v = a.getAttribute('href');
-    if (/^https?:/i.test(v)) { a.target = '_blank'; a.rel = 'noopener noreferrer'; return; }
-    const z = resolve(v);
+    a.href = '#';
     a.addEventListener('click', (e) => {
       e.preventDefault();
       if (z) gotoEpubHref(z);
     });
-  });
-  root.querySelectorAll('link, script, style').forEach((n) => n.remove());
+  };
+  const children = (from, to) => {
+    for (const n of from.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE || n.nodeType === Node.CDATA_SECTION_NODE) to.appendChild(document.createTextNode(n.data));
+      else if (n.nodeType === Node.ELEMENT_NODE) element(n, to);
+    }
+    return to;
+  };
+  const element = (src, to) => {
+    const tag = src.localName.toLowerCase();
+    if (EPUB_DROP.has(tag)) return;
+    if (tag === 'svg') { to.appendChild(drawing(src)); return; }
+    const math = src.namespaceURI === MATH_NS && EPUB_MATH.has(tag);
+    if (!math && !EPUB_TAGS.has(tag)) { children(src, to); return; }
+    if (tag === 'img') {
+      const img = picture(src.getAttribute('src'), src.getAttribute('alt'));
+      for (const k of ['width', 'height', 'title']) if (src.hasAttribute(k)) img.setAttribute(k, src.getAttribute(k));
+      to.appendChild(img);
+      return;
+    }
+    const el = math ? document.createElementNS(MATH_NS, tag) : document.createElement(tag);
+    for (const a of src.attributes) if (EPUB_ATTR.has(a.localName.toLowerCase())) el.setAttribute(a.localName.toLowerCase(), a.value);
+    if (!math && src.style) for (const k of EPUB_STYLE) { const v = src.style.getPropertyValue(k); if (v) el.style.setProperty(k, v); }
+    if (tag === 'a' && src.hasAttribute('href')) link(el, src.getAttribute('href').trim());
+    to.appendChild(children(src, el));
+  };
+  return children(doc.body || doc.documentElement, document.createDocumentFragment());
 }
 
 /* ============================ keyboard ============================ */

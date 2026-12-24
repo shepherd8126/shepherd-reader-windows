@@ -59,7 +59,7 @@ namespace ShepherdReader
             { ".bmp", "image/bmp" }, { ".avif", "image/avif" }, { ".jfif", "image/jpeg" },
             { ".svg", "image/svg+xml" },
             { ".xhtml", "application/xhtml+xml" }, { ".html", "text/html" }, { ".htm", "text/html" },
-            { ".css", "text/css" }, { ".js", "text/javascript" },
+            { ".css", "text/css" },   // and no script: nothing out of a book or a folder is one of the app's
             { ".ttf", "font/ttf" }, { ".otf", "font/otf" }, { ".woff", "font/woff" }, { ".woff2", "font/woff2" },
             { ".xml", "application/xml" }, { ".ncx", "application/x-dtbncx+xml" },
             { ".opf", "application/oebps-package+xml" },
@@ -71,6 +71,17 @@ namespace ShepherdReader
         {
             string t;
             return ByExt.TryGetValue(Path.GetExtension(path ?? ""), out t) ? t : "application/octet-stream";
+        }
+
+        /// <summary>A kind of file the engine will repeat in its answer. A book writes the kinds of its own files, so the words are
+        /// read before they are used: a kind and nothing else (a line break here would let a book add to the answer), and never a
+        /// script's, because the page runs any script this engine hands out.</summary>
+        public static bool Plain(string type)
+        {
+            if (string.IsNullOrEmpty(type) || type.Length > 100 || type.IndexOf('/') <= 0) return false;
+            foreach (char c in type)
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '+' || c == '-' || c == '.')) return false;
+            return type.IndexOf("script", StringComparison.OrdinalIgnoreCase) < 0;
         }
 
         public static bool IsImage(string path)
@@ -644,7 +655,7 @@ namespace ShepherdReader
         public string ContentTypeOf(string zipPath)
         {
             string ct;
-            if (zipPath != null && manifestTypes.TryGetValue(Norm(zipPath), out ct) && ct.Length > 0) return ct;
+            if (zipPath != null && manifestTypes.TryGetValue(Norm(zipPath), out ct) && Media.Plain(ct)) return ct;
             return Media.Of(zipPath);
         }
 
