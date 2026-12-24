@@ -282,6 +282,7 @@ let query = '';
 
 const cur = {
   book: null,
+  placed: false,     // the open book is at the reader's place; until then there is no place of its own to save
   source: null,      // PdfSource | ComicSource | null
   epub: null,
   count: 0,
@@ -353,7 +354,7 @@ function toast(msg, ms) {
 })();
 
 function flushProgress() {
-  if (!cur.book) return;
+  if (!cur.book || !cur.placed) return;
   clearTimeout(progTimer);
   const b = cur.book;
   try {
@@ -1617,6 +1618,7 @@ async function openBook(id) {
   const b = byId.get(id);
   if (!b) return;
   cur.book = b;
+  cur.placed = false;
   cur.token++;
   document.body.dataset.view = 'reader';
   $('loading').hidden = false;
@@ -1683,6 +1685,7 @@ async function openBook(id) {
   if (b.pages !== cur.count) { b.pages = cur.count; patchBook(b.id, { pages: cur.count }); }
   updateChrome();
   renderToc();
+  cur.placed = true;
   gotoPage(Math.min(b.currentPage || 0, Math.max(0, cur.count - 1)), true);
 
   // gotoPage lands on the page's leading edge; the saved offset WITHIN that page is what makes
@@ -2537,7 +2540,8 @@ function readProgress() {
 
 let progTimer = null;
 function saveProgress(now) {
-  if (!cur.book) return;
+  // A book still opening, or one that did not open, stands at page 1 or at the last book's page: not a place anybody read to.
+  if (!cur.book || !cur.placed) return;
   const b = cur.book;
   b.currentPage = cur.page;
   b.scrollX = getSX();
