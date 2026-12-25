@@ -283,6 +283,7 @@ let query = '';
 const cur = {
   book: null,
   placed: false,     // the open book is at the reader's place; until then there is no place of its own to save
+  opening: 0,        // counts openings and closings; an opening that finds it moved on was overtaken, and stops there
   source: null,      // PdfSource | ComicSource | null
   epub: null,
   count: 0,
@@ -1620,6 +1621,10 @@ async function openBook(id) {
   cur.book = b;
   cur.placed = false;
   cur.token++;
+  // Two books can be opening at once: a second is chosen while the first still loads. The first must then leave everything
+  // alone, or its pages, its error or its place would land on the second.
+  const opening = ++cur.opening;
+  const overtaken = () => opening !== cur.opening;
   document.body.dataset.view = 'reader';
   $('loading').hidden = false;
   $('reader-error').hidden = true;
@@ -1646,27 +1651,37 @@ async function openBook(id) {
     // with no end — that is indistinguishable from a crash to whoever is holding the laptop.
     await withTimeout(45000, 'opening this book', (async () => {
       if (b.type === 'pdf') {
-        cur.source = await PdfSource.open(b);
+        const source = await PdfSource.open(b);
+        if (overtaken()) { source.destroy(); return; }
+        cur.source = source;
         cur.epub = null;
         cur.count = cur.source.count;
         host.log('info', 'pdf open ok: ' + cur.count + ' pages in ' + Math.round(performance.now() - t0) + 'ms');
         await buildPages();
-        cur.toc = await cur.source.outline();
+        if (overtaken()) return;
+        const toc = await source.outline();
+        if (overtaken()) return;
+        cur.toc = toc;
       } else if (b.type === 'epub') {
         await openEpub(b);
+        if (overtaken()) return;
         host.log('info', 'epub open ok: ' + cur.count + ' sections');
       } else {
-        cur.source = await ComicSource.open(b);
+        const source = await ComicSource.open(b);
+        if (overtaken()) return;
+        cur.source = source;
         cur.epub = null;
         cur.count = cur.source.count;
         host.log('info', 'comic open ok: ' + cur.count + ' pages');
         await buildPages();
+        if (overtaken()) return;
         cur.toc = [];
       }
     })());
   } catch (e) {
     const msg = (e && e.message) ? e.message : 'unknown error';
     host.log('error', 'open failed [' + b.type + '] ' + b.name + ': ' + msg);
+    if (overtaken()) return;
     $('loading').hidden = true;
     const err = $('reader-error');
     err.hidden = false;
@@ -1681,6 +1696,7 @@ async function openBook(id) {
     return;
   }
 
+  if (overtaken()) return;
   $('loading').hidden = true;
   if (b.pages !== cur.count) { b.pages = cur.count; patchBook(b.id, { pages: cur.count }); }
   updateChrome();
@@ -1705,6 +1721,7 @@ async function openBook(id) {
 function closeBook() {
   saveProgress(true);
   cur.token++;
+  cur.opening++;
   if (cur.source) { cur.source.destroy(); cur.source = null; }
   cur.epub = null;
   cur.pages = [];
@@ -1745,7 +1762,9 @@ async function buildPages() {
   pages.textContent = '';
   cur.pages = [];
 
+  const opening = cur.opening;
   const first = await cur.source.natural(0);
+  if (opening !== cur.opening) return;
   cur.lastNatural = first;      // fallback size for pages whose real dimensions aren't known yet
   const box = fitBase(first);
   liveZoom = committedZoom = opt('zoom') || 1;
@@ -2830,7 +2849,9 @@ function updateChrome() {
 /* ============================ epub ============================ */
 
 async function openEpub(book) {
+  const opening = cur.opening;
   const meta = await api.get('/api/epub?id=' + encodeURIComponent(book.id));
+  if (opening !== cur.opening) return;
   if (meta.error) throw new Error(meta.error);
   cur.epub = meta;
   cur.source = null;

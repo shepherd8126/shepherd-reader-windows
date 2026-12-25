@@ -7,7 +7,7 @@
 ; never lose a 2,000-book library.
 
 #define AppName        "Shepherd Reader"
-#define AppVersion     "1.0.0"
+#define AppVersion     "1.0.1"
 #define AppPublisher   "Shepherd"
 #define AppExeName     "ShepherdReader.exe"
 

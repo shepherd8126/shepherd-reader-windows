@@ -114,7 +114,7 @@ namespace ShepherdReader
         LocalServer server;
         string statePath = Path.Combine(Program.DataDir, "windowstate.txt");
 
-        const string AppVersion = "1.0.0";
+        const string AppVersion = "1.0.1";
         const string UpdateFeed = "https://github.com/shepherd8126/shepherd-reader-releases/releases/latest/download/latest.json";
         const string WindowTitle = "Shepherd Reader | Library";
 
