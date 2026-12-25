@@ -19,7 +19,10 @@ namespace ShepherdReader
     {
         readonly string appDir, publicDir, libDir, dataDir;
         readonly string settingsPath, statePath, runningPath, annotDir, coverDir, pageCacheDir;
-        readonly string initialFile;
+        // The book the page opens as it comes up. Set as the app starts, and by a file sent before the page has asked for its books.
+        string initialFile;
+        bool pageCame;
+        readonly object startGate = new object();
         readonly Library library;
 
         readonly HashSet<string> extraAllowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -61,8 +64,13 @@ namespace ShepherdReader
             try { Directory.CreateDirectory(annotDir); Directory.CreateDirectory(coverDir); Directory.CreateDirectory(pageCacheDir); } catch { }
 
             library = new Library(dataDir);
-            this.initialFile = initialFile;
-            if (!string.IsNullOrEmpty(initialFile)) AllowFileDir(initialFile);
+            if (!string.IsNullOrEmpty(initialFile) && File.Exists(initialFile) && Book.TypeFromPath(initialFile) != BookType.Unknown)
+            {
+                this.initialFile = initialFile;
+                AllowFileDir(initialFile);
+                // A file from outside the library is not one of its books yet, and the page is told of books only.
+                if (library.ByPath(initialFile) == null) { library.AddStandalone(initialFile); library.Save(); }
+            }
         }
 
         // ---------------- lifecycle ----------------
@@ -246,6 +254,8 @@ namespace ShepherdReader
                 AllowFileDir(full);
                 Book b = library.ByPath(full) ?? library.AddStandalone(full);
                 library.Save();
+                // Before the page is there nobody hears OpenFile: the file waits, and the page opens it as it comes up.
+                lock (startGate) { if (!pageCame) initialFile = full; }
                 if (OpenFile != null) OpenFile(full);
                 WriteJson(ns, "{\"ok\":true,\"id\":" + Json.Str(b == null ? "" : b.Id) + "}");
                 return;
@@ -255,14 +265,15 @@ namespace ShepherdReader
 
             if (pathname == "/api/library" && method == "GET")
             {
-                string ini = "null";
-                if (!string.IsNullOrEmpty(initialFile))
+                string ini = "null", first;
+                lock (startGate) { pageCame = true; first = initialFile; }
+                if (!string.IsNullOrEmpty(first))
                 {
-                    Book ib = library.ByPath(initialFile);
+                    Book ib = library.ByPath(first);
                     if (ib != null) ini = Json.Str(ib.Id);
                 }
                 string json = library.LibraryJson();
-                // splice in initialFile without re-serializing the whole index
+                // splice in the first book without re-serializing the whole index
                 json = json.Substring(0, json.Length - 1) + ",\"initialId\":" + ini +
                        ",\"rarAvailable\":" + (Unpacker.RarTool != null ? "true" : "false") + "}";
                 WriteJson(ns, json);

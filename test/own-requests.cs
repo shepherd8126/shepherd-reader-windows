@@ -203,6 +203,46 @@ static class OwnRequestsTest
             Check("own: and it is gone", Ask("GET", "/api/library", PageGet()).Body.Contains("mine\""), false);
         }
         finally { server.Stop(); }
+        AtStart();
+    }
+
+    // The app started with a file opens that file, wherever it lies: the page asks for the books and is told which to open.
+    // Until 25 December 2026 it was told only of a book it knew already, and a new one was left lying without a word.
+    static string First() { return Regex.Match(Ask("GET", "/api/library", PageGet()).Body, "\"initialId\":(null|\"[^\"]*\")").Groups[1].Value; }
+    static bool Knows(string id) { return id.Length > 10 && Ask("GET", "/api/pdf?id=" + id.Trim('"'), PageGet()).Body.Contains("Read by its own app"); }
+
+    static void AtStart()
+    {
+        Lay("-start");
+        LocalServer s = NewServer(theirs); port = s.Start();
+        string id;
+        try { id = First(); Check("at the start: a file from outside the library is the one to open", Knows(id), true); }
+        finally { s.Stop(); }
+        s = NewServer(theirs); port = s.Start();
+        try { Check("at the start: the next time it is the same book", First(), id); }
+        finally { s.Stop(); }
+        foreach (string no in new[] { Path.Combine(other, "gone.pdf"), Path.Combine(work, "notes.txt"), other })
+        {
+            if (no.EndsWith(".txt")) File.WriteAllText(no, "not a book");
+            s = NewServer(no); port = s.Start();
+            try { Check("at the start: nothing is opened for " + Path.GetFileName(no), First(), "null"); }
+            finally { s.Stop(); }
+        }
+        // a second file comes while the window is still opening, before its page has asked for anything
+        s = NewServer(null); port = s.Start();
+        try
+        {
+            Ask("POST", "/api/open?path=" + Q(theirs), PagePost());
+            Check("at the start: a file sent before the page is there waits for it", Knows(First()), true);
+        }
+        finally { s.Stop(); }
+        s = NewServer(null); port = s.Start();
+        try
+        {
+            First(); Ask("POST", "/api/open?path=" + Q(theirs), PagePost());
+            Check("at the start: one sent later is for the open page alone", First(), "null");
+        }
+        finally { s.Stop(); }
     }
 
     static void Run(string args)
